@@ -9,8 +9,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
-import tempfile
 import zipfile
 
 ARTIFACT = "control-freak-release.zip"
@@ -22,6 +22,7 @@ PACKAGE_FILES = (
     "service.py", "stateio.py", "tailscale.py", "text.py", "ui.py", "updates.py", "web.py",
     "assets/fonts/DejaVuSans.ttf", "assets/fonts/DejaVuSans-Bold.ttf", "assets/fonts/LICENSE.txt",
 )
+MAX_STAGED_RELEASE = 512 * 1024 * 1024
 
 
 def _canonical(value: dict) -> bytes:
@@ -93,6 +94,157 @@ def _tailscale_provenance(data: bytes) -> dict:
     return {"policy": "signed-source-pinned-version-and-architecture-sha256", "version": version, "archives": archives}
 
 
+def _directory_identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _validate_release_directory(info: os.stat_result) -> None:
+    sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022 and not sticky_root:
+        raise RuntimeError("unsafe release output parent")
+
+
+def _open_output_parent(path: Path, *, create: bool = True) -> tuple[int, tuple[int, int]]:
+    absolute = path.absolute()
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in absolute.parts[1:]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    raise RuntimeError("release output parent changed during build")
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+                os.fsync(descriptor)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            except OSError as exc:
+                raise RuntimeError("unsafe release output parent") from exc
+            try:
+                _validate_release_directory(os.fstat(child))
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        info = os.fstat(descriptor)
+        _validate_release_directory(info)
+        return descriptor, _directory_identity(info)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _validate_parent_identity(parent_fd: int, path: Path, expected: tuple[int, int]) -> None:
+    current = os.fstat(parent_fd)
+    try:
+        live_fd, live_identity = _open_output_parent(path, create=False)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("release output parent changed during build") from exc
+    os.close(live_fd)
+    _validate_release_directory(current)
+    if _directory_identity(current) != expected or live_identity != expected:
+        raise RuntimeError("release output parent changed during build")
+
+
+def _create_staging(parent_fd: int, output_name: str) -> tuple[str, int, tuple[int, int]]:
+    for _attempt in range(16):
+        name = f".{output_name}-{os.urandom(12).hex()}"
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        try:
+            os.fsync(parent_fd)
+            descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+                os.close(descriptor)
+                raise RuntimeError("unsafe release staging directory")
+            return name, descriptor, _directory_identity(info)
+        except BaseException:
+            os.rmdir(name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            raise
+    raise RuntimeError("could not allocate release staging directory")
+
+
+def _write_staged_file(staging_fd: int, name: str, data: bytes) -> None:
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging_fd)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("short release staging write")
+            view = view[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _read_staged_file(staging_fd: int, name: str) -> bytes:
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=staging_fd)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > MAX_STAGED_RELEASE:
+            raise RuntimeError("unsafe staged release file")
+        data = bytearray()
+        while len(data) <= MAX_STAGED_RELEASE:
+            chunk = os.read(descriptor, min(1024 * 1024, MAX_STAGED_RELEASE + 1 - len(data)))
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+        raise RuntimeError("staged release is too large")
+    finally:
+        os.close(descriptor)
+
+
+def _cleanup_staging(parent_fd: int, name: str, expected: tuple[int, int]) -> None:
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(descriptor)
+        if _directory_identity(info) != expected or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+            raise RuntimeError("release staging directory changed during cleanup")
+        entries = os.listdir(descriptor)
+        if set(entries) - {ARTIFACT, METADATA}:
+            raise RuntimeError("unexpected release staging entry")
+        total = 0
+        for entry in entries:
+            child = os.stat(entry, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(child.st_mode) or child.st_uid != os.geteuid():
+                raise RuntimeError("unsafe release staging entry")
+            total += child.st_size
+        if total > 2 * MAX_STAGED_RELEASE:
+            raise RuntimeError("release staging directory is too large")
+    finally:
+        os.close(descriptor)
+    shutil.rmtree(Path(name), dir_fd=parent_fd)
+    os.fsync(parent_fd)
+
+
+def _fsync_published_parent(parent_fd: int) -> None:
+    os.fsync(parent_fd)
+
+
+def _empty_output_identity(parent_fd: int, name: str) -> tuple[int, int] | None:
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError("release output must be absent or empty") from exc
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022 or os.listdir(descriptor):
+            raise RuntimeError("release output must be absent or empty")
+        return _directory_identity(info)
+    finally:
+        os.close(descriptor)
+
+
 def build_release(source: Path, output: Path, release_id: str, channel: str, batocera: list[str], sequence: int, notes: str) -> tuple[Path, Path]:
     if not RELEASE_ID.fullmatch(release_id) or channel not in {"stable", "nightly"} or not batocera or len(batocera) != len(set(batocera)) or set(batocera) - {"43", "44"} or type(sequence) is not int or sequence < 1 or len(notes.encode()) > 16384:
         raise ValueError("invalid release metadata")
@@ -108,24 +260,31 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
     tailscale = _tailscale_provenance(snapshot["src/control_freak/tailscale.py"])
     trust = snapshot["deploy/release-trust.json"]
     output = output.absolute()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if output.is_symlink() or output.exists() and (not output.is_dir() or any(output.iterdir())):
-        raise RuntimeError("release output must be absent or empty")
-    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
-    artifact = staging / ARTIFACT
+    parent_fd, parent_identity = _open_output_parent(output.parent)
+    staging_name = ""
+    staging_fd = -1
+    staging_identity = (-1, -1)
+    published = False
     files = []
     try:
-        with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for relative, data in snapshot.items():
-                name = f"control-freak-release/{relative}"
-                mode = 0o755 if relative == "deploy/control_freak" else 0o444 if relative in {"deploy/release-trust.json", "deploy/release-trust.sig"} else 0o644
-                info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = (0o100000 | mode) << 16
-                info.create_system = 3
-                archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-                files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
-        artifact_data = artifact.read_bytes()
+        _validate_parent_identity(parent_fd, output.parent, parent_identity)
+        output_identity = _empty_output_identity(parent_fd, output.name)
+        staging_name, staging_fd, staging_identity = _create_staging(parent_fd, output.name)
+        artifact_fd = os.open(ARTIFACT, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging_fd)
+        with os.fdopen(artifact_fd, "w+b") as artifact_handle:
+            with zipfile.ZipFile(artifact_handle, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                for relative, data in snapshot.items():
+                    name = f"control-freak-release/{relative}"
+                    mode = 0o755 if relative == "deploy/control_freak" else 0o444 if relative in {"deploy/release-trust.json", "deploy/release-trust.sig"} else 0o644
+                    info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = (0o100000 | mode) << 16
+                    info.create_system = 3
+                    archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                    files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
+            artifact_handle.flush()
+            os.fsync(artifact_handle.fileno())
+        artifact_data = _read_staged_file(staging_fd, ARTIFACT)
         inputs_sha256 = hashlib.sha256(_canonical({"files": files})).hexdigest()
         value = {
             "version": 2,
@@ -143,32 +302,31 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
             },
             "files": files,
         }
-        metadata = staging / METADATA
-        metadata.write_bytes(_canonical(value))
-        for path in (artifact, metadata):
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(staging_fd)
-        finally:
-            os.close(staging_fd)
-        if output.exists():
-            output.rmdir()
-        os.rename(staging, output)
-        parent_fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        _write_staged_file(staging_fd, METADATA, _canonical(value))
+        os.fsync(staging_fd)
+        _validate_parent_identity(parent_fd, output.parent, parent_identity)
+        if output_identity is not None:
+            if _empty_output_identity(parent_fd, output.name) != output_identity:
+                raise RuntimeError("release output changed during build")
+            os.rmdir(output.name, dir_fd=parent_fd)
             os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
+        os.close(staging_fd)
+        staging_fd = -1
+        os.rename(staging_name, output.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        published = True
+        _fsync_published_parent(parent_fd)
         return output / ARTIFACT, output / METADATA
     except BaseException:
-        if staging.exists():
-            shutil.rmtree(staging)
+        if not published and staging_name:
+            if staging_fd >= 0:
+                os.close(staging_fd)
+                staging_fd = -1
+            _cleanup_staging(parent_fd, staging_name, staging_identity)
         raise
+    finally:
+        if staging_fd >= 0:
+            os.close(staging_fd)
+        os.close(parent_fd)
 
 
 def main() -> None:

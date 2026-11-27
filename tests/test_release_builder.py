@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tomllib
@@ -196,6 +197,101 @@ def test_release_builder_refuses_nonempty_output_without_mixing_snapshots(tmp_pa
 
     assert prior.read_text() == "prior"
     assert set(output.iterdir()) == {prior}
+
+
+def test_release_builder_rejects_symlinked_output_parent_before_writing(tmp_path: Path) -> None:
+    source = release_source(tmp_path)
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir(mode=0o700)
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="unsafe release output parent"):
+        build_release(source, linked_parent / "release", "1.2.3", "stable", ["43"], 1, "Notes")
+
+    assert list(real_parent.iterdir()) == []
+
+
+def test_release_builder_detects_parent_replacement_and_cleans_anchored_staging(tmp_path: Path, monkeypatch) -> None:
+    source = release_source(tmp_path)
+    parent = tmp_path / "publish"
+    parent.mkdir(mode=0o700)
+    displaced = tmp_path / "displaced"
+    validate = release_builder._validate_parent_identity
+    calls = 0
+
+    def replace(directory_fd, path, expected):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            parent.rename(displaced)
+            parent.mkdir(mode=0o700)
+        return validate(directory_fd, path, expected)
+
+    monkeypatch.setattr(release_builder, "_validate_parent_identity", replace)
+    with pytest.raises(RuntimeError, match="parent changed"):
+        build_release(source, parent / "release", "1.2.3", "stable", ["43"], 1, "Notes")
+
+    assert list(parent.iterdir()) == []
+    assert list(displaced.iterdir()) == []
+
+
+@pytest.mark.parametrize("condition", ["group-write", "world-write", "sticky-world-write", "owner"])
+def test_release_builder_rejects_unsafe_output_parent(tmp_path: Path, monkeypatch, condition: str) -> None:
+    source = release_source(tmp_path)
+    parent = tmp_path / "publish"
+    parent.mkdir(mode=0o700)
+    if condition == "group-write":
+        parent.chmod(0o720)
+    elif condition == "world-write":
+        parent.chmod(0o702)
+    elif condition == "sticky-world-write":
+        parent.chmod(0o1777)
+    else:
+        uid = os.geteuid()
+        monkeypatch.setattr(release_builder.os, "geteuid", lambda: uid + 1)
+
+    with pytest.raises(RuntimeError, match="unsafe release output parent"):
+        build_release(source, parent / "release", "1.2.3", "stable", ["43"], 1, "Notes")
+
+    assert not (parent / "release").exists()
+
+
+def test_release_builder_post_rename_fsync_failure_leaves_complete_committed_pair(tmp_path: Path, monkeypatch) -> None:
+    source = release_source(tmp_path)
+    parent = tmp_path / "publish"
+    parent.mkdir(mode=0o700)
+    output = parent / "release"
+    monkeypatch.setattr(release_builder, "_fsync_published_parent", lambda _fd: (_ for _ in ()).throw(OSError("fsync failed")))
+
+    with pytest.raises(OSError, match="fsync failed"):
+        build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+
+    assert {path.name for path in output.iterdir()} == {release_builder.ARTIFACT, release_builder.METADATA}
+    value = json.loads((output / release_builder.METADATA).read_text())
+    artifact = (output / release_builder.ARTIFACT).read_bytes()
+    assert value["artifact"]["sha256"] == hashlib.sha256(artifact).hexdigest()
+    assert not any(path.name.startswith(".release-") for path in parent.iterdir())
+
+
+def test_release_builder_precommit_failure_cleans_staging_and_empty_output_is_supported(tmp_path: Path, monkeypatch) -> None:
+    source = release_source(tmp_path)
+    parent = tmp_path / "publish"
+    parent.mkdir(mode=0o700)
+    output = parent / "release"
+    output.mkdir(mode=0o700)
+    write = release_builder._write_staged_file
+    monkeypatch.setattr(release_builder, "_write_staged_file", lambda *_args: (_ for _ in ()).throw(OSError("write failed")))
+
+    with pytest.raises(OSError, match="write failed"):
+        build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+    assert output.is_dir() and list(output.iterdir()) == []
+    assert not any(path.name.startswith(".release-") for path in parent.iterdir())
+
+    monkeypatch.setattr(release_builder, "_write_staged_file", write)
+    artifact, metadata = build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+    assert artifact.is_file() and metadata.is_file()
+    assert not any(path.name.startswith(".release-") for path in parent.iterdir())
 
 
 @pytest.mark.parametrize("batocera", [[], ["42"], ["45"], ["43", "43"], ["43", "44", "45"]])
