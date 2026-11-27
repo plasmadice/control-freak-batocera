@@ -166,6 +166,15 @@ def test_tailscale_requires_installation_valid_address_and_web_access() -> None:
     assert model.row("tailscale").reason == "The Web app did not start."
 
 
+def test_local_tailscale_setup_requires_disconnect_confirmation_and_recovery_path() -> None:
+    model = build_fixture_model(device_name="HAKU", tailscale_installed=True)
+    row = model.row("tailscale-login")
+    assert "HAKU" in row.confirm
+    assert "no advertised tags" in row.confirm
+    assert "may disconnect" in row.confirm
+    assert "local controller UI" in row.confirm
+
+
 def test_tailscale_address_stays_hidden_until_its_toggle_is_enabled() -> None:
     model = build_fixture_model(tailscale_address="100.64.0.50", web_runtime_available=True, web_token="pair-token")
     model.select("web-access")

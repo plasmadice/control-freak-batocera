@@ -168,9 +168,10 @@ def _configure_web_serialized(
 
     with locked(state_path) as (directory_fd, name):
         previous = _read_state(directory_fd, name)
+        previous_healthy = bool(previous["enabled"] and healthy(previous["port"]))
         state = _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale, port=port, rotate_pin=rotate_pin)
         port_changed = state["port"] != previous["port"]
-        was_running = bool(enabled and previous["enabled"] and not port_changed and healthy(previous["port"]))
+        was_running = bool(enabled and previous["enabled"] and not port_changed and previous_healthy)
         actions = (
             ("enable", "start") if enabled and not previous["enabled"]
             else ("restart",) if enabled and port_changed
@@ -187,14 +188,18 @@ def _configure_web_serialized(
     succeeded = all(invoke(action) for action in actions)
     running = bool(enabled and succeeded and (was_running or healthy(state["port"])))
     if enabled and not running:
-        if not previous["enabled"]:
-            invoke("stop")
-            invoke("disable")
-        elif not was_running:
-            invoke("stop")
         with locked(state_path) as (directory_fd, name):
             persisted_state = {key: value for key, value in state.items() if key not in {"pairing_token", "pin"}}
             if _read_state(directory_fd, name) == persisted_state:
                 write_json(directory_fd, name, previous)
+        compensated = True
+        if not previous["enabled"]:
+            compensated = invoke("stop") and invoke("disable")
+        elif previous_healthy:
+            compensated = invoke("restart") and healthy(previous["port"])
+        else:
+            compensated = invoke("stop")
+        if not compensated:
+            raise RuntimeError("The Web app did not become healthy and the previous service state could not be restored")
         raise RuntimeError("The Web app did not become healthy")
     return {**state, "running": running}

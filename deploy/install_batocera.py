@@ -72,6 +72,7 @@ RELEASE_MANIFEST = "manifest.json"
 TRUST_STATEMENT = "trust.json"
 TRUST_SIGNATURE = "trust.sig"
 QUARANTINE = re.compile(r"^\.control-freak-remove-[0-9a-f]{24}$")
+PURGE_QUARANTINE = re.compile(r"^\.purge-[0-9a-f]{24}$")
 LOCK_FILE = ".control-freak.lock"
 _ACTIVE_LIFECYCLE_LOCK: int | None = None
 OS_RELEASE_PATH = Path("/etc/os-release")
@@ -80,6 +81,7 @@ SERVICE_NAME = "control_freak"
 SERVICE_MODE = 0o755
 UNINSTALL_JOURNAL = "uninstall-runtime.json"
 UNINSTALL_INTENT = "uninstall-intent.json"
+PURGE_JOURNAL = "purge-runtime.json"
 RUNTIME_LOCK = "web.lock"
 RUNTIME_LOCKOUT = "runtime.lockout"
 INSTALL_ACTIVATION = "install-activation.json"
@@ -91,9 +93,9 @@ STATE=/userdata/system/control-freak/tailscale/state
 PID=/var/run/control-freak-tailscaled.pid
 case "$1" in
 start) mkdir -p "$STATE" /var/run/tailscale; start-stop-daemon -S -q -b -m -p "$PID" -x "$DAEMON" -- --state="$STATE/tailscaled.state" --socket=/var/run/tailscale/tailscaled.sock ;;
-stop) start-stop-daemon -K -q -p "$PID" --remove-pidfile ;;
+stop) start-stop-daemon -K -q -p "$PID" -x "$DAEMON" --remove-pidfile ;;
 restart) "$0" stop; "$0" start ;;
-status) test -s "$PID" && kill -0 "$(cat "$PID")" ;;
+status) start-stop-daemon -K -t -q -p "$PID" -x "$DAEMON" ;;
 *) exit 2 ;;
 esac
 """
@@ -2177,6 +2179,7 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
     snapshot: Path | None = None
     application_staging: Path | None = None
     try:
+        _recover_purge_locked(root, pygame_fd, services_fd)
         strategy = _registration_strategy(root, app)
         native_pygame = root / LEGACY_APP_PARENT_REL
         if strategy == "native" and (native_pygame.exists() or native_pygame.is_symlink()):
@@ -2548,7 +2551,7 @@ def rollback(userdata: Path) -> list[str]:
         os.close(pygame_fd)
 
 
-def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
+def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> list[str]:
     root = _safe_root(userdata)
     app = root / APP_REL
     pygame = root / APP_PARENT_REL
@@ -2567,6 +2570,7 @@ def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
         raise
     lock_fd = _lifecycle_lock(pygame_fd)
     try:
+        _recover_purge_locked(root, pygame_fd, services_fd)
         uninstall_intent = _uninstall_intent(root)
         preflight_manifest = None
         if (app / ROOT_MANIFEST).is_file() and not (app / ROOT_MANIFEST).is_symlink():
@@ -2636,7 +2640,7 @@ def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
             manifest, current = uninstall_intent["manifest"], None
         if target != app:
             _read_shutdown_journal(root)
-        operations = [f"remove {APP_REL}", "unregister from pygame system"]
+        operations = [f"remove {APP_REL}", "unregister from pygame system"] + (["remove all Control Freak configuration and managed Tailscale"] if purge else [])
         if dry_run:
             return operations
         # Recheck the complete owned tree before the first mutation.
@@ -2737,6 +2741,8 @@ def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
         if _read_shutdown_journal(root) is not None:
             _clear_shutdown_journal(root)
         _fresh_activation(root, False)
+        if purge:
+            _purge_locked(root, pygame_fd, services_fd)
         _clear_uninstall_intent(root)
         return []
     finally:
@@ -2746,55 +2752,181 @@ def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
         os.close(pygame_fd)
 
 
+def _named_service_state(name: str) -> tuple[bool, bool]:
+    listing = subprocess.run(["/usr/bin/batocera-services", "list", "user"], check=False, capture_output=True, text=True)
+    states = [line.split(";", 1)[1].strip() for line in listing.stdout.splitlines() if ";" in line and line.split(";", 1)[0] == name] if listing.returncode == 0 else []
+    enabled = len(states) == 1 and states[0] == "*"
+    running = subprocess.run(["/usr/bin/batocera-services", "status", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return enabled, running
+
+
+def _named_service_action(name: str, action: str) -> None:
+    if subprocess.run(["/usr/bin/batocera-services", action, name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise RuntimeError(f"Could not {action} managed Tailscale service")
+
+
+def _valid_tailscale_service(services_fd: int | None) -> tuple[bytes, os.stat_result] | None:
+    if services_fd is None:
+        return None
+    try:
+        data, info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o755 or data != TAILSCALE_SERVICE.encode():
+        raise RuntimeError("Refusing unknown managed Tailscale service")
+    return data, info
+
+
+def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
+    """Crash-recoverable purge while the lifecycle lock is held."""
+    try:
+        os.stat("app", dir_fd=state_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError("Uninstall Control Freak before removing its data")
+    service = _valid_tailscale_service(services_fd)
+    enabled, running = _named_service_state(TAILSCALE_SERVICE_NAME) if service is not None else (False, False)
+    quarantine = f".purge-{secrets.token_hex(12)}"
+    names = sorted(name for name in os.listdir(state_fd) if name not in {LOCK_FILE, UNINSTALL_INTENT, PURGE_JOURNAL} and not name.startswith(".purge-"))
+    journal = {"version": 1, "quarantine": quarantine, "names": names, "service": service is not None, "enabled": enabled, "running": running}
+    _atomic_write_at(state_fd, PURGE_JOURNAL, _json_bytes(journal), 0o600)
+    os.mkdir(quarantine, 0o700, dir_fd=state_fd)
+    quarantine_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+    service_removed = False
+    try:
+        for name in names:
+            try:
+                os.rename(name, name, src_dir_fd=state_fd, dst_dir_fd=quarantine_fd)
+            except FileNotFoundError:
+                pass
+        os.fsync(quarantine_fd)
+        os.fsync(state_fd)
+        if service is not None:
+            _named_service_action(TAILSCALE_SERVICE_NAME, "disable")
+            if _named_service_state(TAILSCALE_SERVICE_NAME)[0]:
+                raise RuntimeError("Could not disable managed Tailscale service")
+            _named_service_action(TAILSCALE_SERVICE_NAME, "stop")
+            if _named_service_state(TAILSCALE_SERVICE_NAME)[1]:
+                raise RuntimeError("Could not stop managed Tailscale service")
+            assert services_fd is not None
+            current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+            if not _same_file(service[1], current_info) or current != service[0]:
+                raise RuntimeError("Managed Tailscale service changed during removal")
+            os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
+            os.fsync(services_fd)
+            service_removed = True
+        os.close(quarantine_fd)
+        quarantine_fd = -1
+        shutil.rmtree(Path(quarantine), dir_fd=state_fd)
+        os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
+        os.fsync(state_fd)
+    except BaseException as exc:
+        if service is not None:
+            assert services_fd is not None
+            if service_removed:
+                _atomic_create_at(services_fd, TAILSCALE_SERVICE_NAME, service[0], 0o755)
+            try:
+                _named_service_action(TAILSCALE_SERVICE_NAME, "enable" if enabled else "disable")
+                _named_service_action(TAILSCALE_SERVICE_NAME, "start" if running else "stop")
+            except RuntimeError as restore_exc:
+                raise RuntimeError("Purge failed and managed Tailscale state could not be restored") from restore_exc
+        if quarantine_fd >= 0:
+            for name in names:
+                try:
+                    os.rename(name, name, src_dir_fd=quarantine_fd, dst_dir_fd=state_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(quarantine_fd)
+        try:
+            os.rmdir(quarantine, dir_fd=state_fd)
+            os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
+            os.fsync(state_fd)
+        except OSError:
+            pass
+        raise exc
+
+
+def _recover_purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
+    try:
+        data, info = _read_at(state_fd, PURGE_JOURNAL)
+        if info.st_mode & 0o777 != 0o600 or info.st_uid != os.geteuid():
+            raise RuntimeError("Invalid purge journal")
+        journal = json.loads(data)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Invalid purge journal") from exc
+    if (
+        not isinstance(journal, dict)
+        or set(journal) != {"version", "quarantine", "names", "service", "enabled", "running"}
+        or journal.get("version") != 1
+        or not isinstance(journal.get("quarantine"), str)
+        or not PURGE_QUARANTINE.fullmatch(journal["quarantine"])
+        or not isinstance(journal.get("names"), list)
+        or any(not isinstance(name, str) or not name or "/" in name or name in {".", "..", LOCK_FILE, PURGE_JOURNAL} for name in journal["names"])
+        or any(type(journal.get(key)) is not bool for key in ("service", "enabled", "running"))
+    ):
+        raise RuntimeError("Invalid purge journal")
+    quarantine = journal["quarantine"]
+    try:
+        quarantine_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+    except OSError as exc:
+        raise RuntimeError("Invalid purge quarantine") from exc
+    try:
+        for name in journal["names"]:
+            try:
+                os.rename(name, name, src_dir_fd=state_fd, dst_dir_fd=quarantine_fd)
+            except FileNotFoundError:
+                pass
+        if journal["service"]:
+            service = _valid_tailscale_service(services_fd)
+            if service is not None:
+                _named_service_action(TAILSCALE_SERVICE_NAME, "disable")
+                _named_service_action(TAILSCALE_SERVICE_NAME, "stop")
+                assert services_fd is not None
+                current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+                if not _same_file(service[1], current_info) or current != service[0]:
+                    raise RuntimeError("Managed Tailscale service changed during purge recovery")
+                os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
+                os.fsync(services_fd)
+    finally:
+        os.close(quarantine_fd)
+    shutil.rmtree(Path(quarantine), dir_fd=state_fd)
+    os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
+    os.fsync(state_fd)
+
+
 def purge_data(userdata: Path, dry_run: bool = False) -> list[str]:
-    """Remove the dedicated Control Freak state tree after a validated uninstall."""
     root = _safe_root(userdata)
     state = root / APP_PARENT_REL
     if not state.exists() and not state.is_symlink():
         return []
-    if state.is_symlink() or not state.is_dir():
-        raise RuntimeError("Refusing unknown Control Freak state root")
-    if (state / "app").exists() or (state / "app").is_symlink():
-        raise RuntimeError("Uninstall Control Freak before removing its data")
     state_fd = _open_owned_dir(state)
-    os.close(state_fd)
-    tailscale_service = root / SERVICES_REL / TAILSCALE_SERVICE_NAME
     services_fd = None
-    if tailscale_service.exists() or tailscale_service.is_symlink():
-        services_fd = _prepare_owned_directory(root, SERVICES_REL, create=False, normalize=False)
-        service_data, info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_mode & 0o777 != 0o755
-            or service_data != TAILSCALE_SERVICE.encode()
-        ):
-            os.close(services_fd)
-            raise RuntimeError("Refusing unknown managed Tailscale service")
-    if dry_run:
+    lock_fd = _lifecycle_lock(state_fd)
+    try:
+        try:
+            services_fd = _prepare_owned_directory(root, SERVICES_REL, create=False, normalize=False)
+        except FileNotFoundError:
+            pass
+        _recover_purge_locked(root, state_fd, services_fd)
+        try:
+            os.stat("app", dir_fd=state_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError("Uninstall Control Freak before removing its data")
+        _valid_tailscale_service(services_fd)
+        if dry_run:
+            return [f"remove {APP_PARENT_REL} configuration and managed Tailscale service"]
+        _purge_locked(root, state_fd, services_fd)
+        return []
+    finally:
+        os.close(lock_fd)
         if services_fd is not None:
             os.close(services_fd)
-        return [f"remove {APP_PARENT_REL} configuration and managed Tailscale service"]
-    if services_fd is not None:
-        stopped = subprocess.run(["/usr/bin/batocera-services", "stop", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if stopped.returncode:
-            running = subprocess.run(["/usr/bin/batocera-services", "status", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if running.returncode == 0:
-                os.close(services_fd)
-                raise RuntimeError("Could not stop managed Tailscale service")
-        disabled = subprocess.run(["/usr/bin/batocera-services", "disable", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if disabled.returncode:
-            os.close(services_fd)
-            raise RuntimeError("Could not disable managed Tailscale service")
-        current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
-        if not _same_file(info, current_info) or current != TAILSCALE_SERVICE.encode():
-            os.close(services_fd)
-            raise RuntimeError("Managed Tailscale service changed during removal")
-        os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
-        os.fsync(services_fd)
-        os.close(services_fd)
-    shutil.rmtree(state)
-    return []
+        os.close(state_fd)
 
 
 def main() -> None:
@@ -2820,10 +2952,7 @@ def main() -> None:
     elif args.rollback:
         operations = rollback(args.root)
     elif args.uninstall:
-        if args.purge_data:
-            purge_data(args.root, True)
-        operations = uninstall(args.root, args.dry_run)
-        operations += purge_data(args.root, args.dry_run) if args.purge_data else []
+        operations = uninstall(args.root, args.dry_run, purge=args.purge_data)
     else:
         if not args.release_id:
             parser.error("--release-id is required for install")

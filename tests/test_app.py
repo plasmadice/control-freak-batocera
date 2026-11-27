@@ -50,24 +50,13 @@ def test_connection_type_distinguishes_wireless_and_ethernet(tmp_path) -> None:
 
 
 def test_tailscale_address_requires_cli_and_connected_ip(monkeypatch) -> None:
-    monkeypatch.setattr(app, "TAILSCALE", Path(__file__))
-    monkeypatch.setattr(app.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="100.64.0.50\n"))
-    assert _tailscale_ipv4() == "100.64.0.50"
-
-    monkeypatch.setattr(app, "TAILSCALE", Path("/definitely/missing/tailscale"))
-    assert _tailscale_ipv4() is None
+    assert _tailscale_ipv4(lambda: {"ip": "100.64.0.50"}) == "100.64.0.50"
+    assert _tailscale_ipv4(lambda: {"ip": ""}) is None
 
 
 def test_tailscale_address_rejects_timeout_and_invalid_output(monkeypatch) -> None:
-    monkeypatch.setattr(app, "TAILSCALE", Path(__file__))
-    monkeypatch.setattr(app.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="not-an-ip\n"))
-    assert _tailscale_ipv4() is None
-
-    def timeout(*_args, **_kwargs):
-        raise app.subprocess.TimeoutExpired("tailscale", 2)
-
-    monkeypatch.setattr(app.subprocess, "run", timeout)
-    assert _tailscale_ipv4() is None
+    assert _tailscale_ipv4(lambda: {"ip": "not-an-ip"}) is None
+    assert _tailscale_ipv4(lambda: (_ for _ in ()).throw(RuntimeError("unavailable"))) is None
 
 
 def test_installed_version_reads_current_pointer(tmp_path) -> None:

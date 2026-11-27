@@ -152,6 +152,33 @@ def test_web_port_change_restarts_service_and_persists_selected_port(tmp_path: P
     assert probes[-1] == 8443
 
 
+def test_failed_enabled_port_restart_restores_previous_json_and_healthy_service(tmp_path: Path) -> None:
+    path = tmp_path / "web.json"
+    update_state(path, enabled=True, tailscale=False, port=8787)
+    service = {"port": 8787}
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        if command[1] == "restart":
+            persisted = read_state(path)
+            service["port"] = persisted["port"]
+            return SimpleNamespace(returncode=1 if persisted["port"] == 8443 else 0)
+        return SimpleNamespace(returncode=0)
+
+    def health(port):
+        return service["port"] == port
+
+    with pytest.raises(RuntimeError, match="did not become healthy"):
+        configure_web(True, False, port=8443, state_path=path, run=run, health=health)
+
+    restored = read_state(path)
+    assert restored["enabled"] is True
+    assert restored["port"] == 8787
+    assert service["port"] == 8787
+    assert [command[1] for command in commands] == ["restart", "restart"]
+
+
 def test_service_enabled_uses_batocera_service_listing() -> None:
     def run(command, **kwargs):
         assert command == ["/usr/bin/batocera-services", "list", "user"]

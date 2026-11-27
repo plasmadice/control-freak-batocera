@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import http.client
+import json
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -84,10 +86,13 @@ def request(server, path: str, cookie: str = "") -> tuple[int, dict[str, str], b
     return result
 
 
-def post(server, path: str, values: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+def post(server, path: str, values: dict[str, str], cookie: str = "") -> tuple[int, dict[str, str], bytes]:
     connection = http.client.HTTPSConnection("127.0.0.1", server.server_port, timeout=2, context=ssl._create_unverified_context())
     body = urlencode(values)
-    connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if cookie:
+        headers["Cookie"] = cookie
+    connection.request("POST", path, body, headers)
     response = connection.getresponse()
     result = response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
     connection.close()
@@ -103,7 +108,10 @@ def test_pin_login_opens_dashboard_without_consuming_pairing_route(tmp_path: Pat
     try:
         assert state["pin"].isdigit() and len(state["pin"]) == 6
         assert state["pin"] not in state_path.read_text()
-        assert post(server, "/login", {"pin": "000000"})[0] == 401
+        persisted = read_state(state_path)
+        assert persisted["pin_kdf"] == web.PIN_KDF
+        assert persisted["pin_iterations"] == web.PIN_ITERATIONS
+        assert persisted["pin_hash"] != web._credential_hash(persisted["pin_salt"], state["pin"])
         status, headers, _body = post(server, "/login", {"pin": state["pin"]})
         assert status == 303
         assert headers["location"] == "/"
@@ -119,18 +127,177 @@ def test_pin_login_opens_dashboard_without_consuming_pairing_route(tmp_path: Pat
 def test_pin_login_is_rate_limited(tmp_path: Path) -> None:
     state_path = tmp_path / "web.json"
     update_state(state_path, enabled=True, tailscale=False)
-    web.Handler.login_failures.clear()
     server = make_server(("127.0.0.1", 0), state_path)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        for _ in range(5):
-            assert post(server, "/login", {"pin": "999999"})[0] == 401
+        assert post(server, "/login", {"pin": "999999"})[0] == 401
         status, headers, _body = post(server, "/login", {"pin": "999999"})
         assert status == 429
-        assert headers["retry-after"] == "300"
+        assert int(headers["retry-after"]) >= 1
     finally:
-        web.Handler.login_failures.clear()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_login_throttle_persists_across_server_restart(tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    update_state(state_path, enabled=True, tailscale=False)
+    for attempt in range(2):
+        server = make_server(("127.0.0.1", 0), state_path)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status = post(server, "/login", {"pin": "999999"})[0]
+            assert status == (401 if attempt == 0 else 429)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+def test_session_idle_expiry_pin_reset_and_logout_revoke_credentials(tmp_path: Path, monkeypatch) -> None:
+    state_path = tmp_path / "web.json"
+    now = [1000.0]
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        assert request(server, "/", cookie)[2].find(b"Authenticated local session") >= 0
+        now[0] += web.SESSION_IDLE_LIFETIME + 1
+        assert b"Enter the six-digit PIN" in request(server, "/", cookie)[2]
+
+        now[0] += 1
+        refreshed = update_state(state_path, enabled=True, tailscale=False, rotate_pin=True)
+        _status, headers, _body = post(server, "/login", {"pin": refreshed["pin"]})
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        token = cookie.split("=", 1)[1]
+        assert post(server, "/logout", {"csrf": web.csrf_token(token)}, cookie)[0] == 303
+        assert read_state(state_path)["session_hash"] == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_pin_reset_revokes_existing_session(tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        assert b"Authenticated local session" in request(server, "/", cookie)[2]
+        update_state(state_path, enabled=True, tailscale=False, rotate_pin=True)
+        assert b"Enter the six-digit PIN" in request(server, "/", cookie)[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_session_absolute_expiry_applies_even_when_recently_active(tmp_path: Path, monkeypatch) -> None:
+    state_path = tmp_path / "web.json"
+    now = [1000.0]
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        persisted = json.loads(state_path.read_text())
+        now[0] += web.SESSION_ABSOLUTE_LIFETIME + 1
+        persisted["session_seen"] = now[0]
+        state_path.write_text(json.dumps(persisted))
+        assert b"Enter the six-digit PIN" in request(server, "/", cookie)[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_legacy_fast_pin_hash_migrates_after_successful_login(tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    current = update_state(state_path, enabled=True, tailscale=False)
+    persisted = read_state(state_path)
+    pin = current["pin"]
+    legacy = {
+        key: value for key, value in persisted.items()
+        if key not in {"pin_kdf", "pin_iterations", "session_created", "session_seen", "login_failures", "login_blocked_until"}
+    }
+    legacy["version"] = 3
+    legacy["pin_hash"] = web._credential_hash(legacy["pin_salt"], pin)
+    state_path.write_text(json.dumps(legacy))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert post(server, "/login", {"pin": pin})[0] == 303
+        upgraded = read_state(state_path)
+        assert upgraded["pin_kdf"] == web.PIN_KDF
+        assert upgraded["pin_iterations"] == web.PIN_ITERATIONS
+        assert upgraded["pin_hash"] == web._pin_hash(upgraded["pin_salt"], pin)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_tailscale_changes_require_exact_confirmation(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "setup_tailscale", lambda name, tags: calls.append((name, tags)) or {})
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        token = cookie.split("=", 1)[1]
+        values = {"csrf": web.csrf_token(token), "name": "cabinet", "tags": "tag:arcade"}
+        status, _headers, body = post(server, "/tailscale", values, cookie)
+        assert status == 200
+        assert b"cabinet" in body and b"tag:arcade" in body
+        assert b"disconnect" in body and b"local controller UI" in body
+        assert calls == []
+        assert post(server, "/tailscale/apply", values, cookie)[0] == 409
+        match = re.search(rb'name="confirmation" value="([^"]+)"', body)
+        assert match is not None
+        values["confirmation"] = match.group(1).decode()
+        assert post(server, "/tailscale/apply", values, cookie)[0] == 303
+        assert calls == [("cabinet", "tag:arcade")]
+        assert post(server, "/tailscale/apply", values, cookie)[0] == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_tailscale_confirmation_cache_is_bounded(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        token = cookie.split("=", 1)[1]
+        values = {"csrf": web.csrf_token(token), "name": "cabinet", "tags": ""}
+        for _ in range(70):
+            assert post(server, "/tailscale", values, cookie)[0] == 200
+        assert len(server.RequestHandlerClass.tailscale_confirmations) <= 64
+    finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
@@ -195,12 +362,16 @@ def test_tailscale_destination_requires_explicit_exposure() -> None:
     assert request_allowed("192.168.1.50", state, "100.64.0.50", "192.168.1.50") is True
     assert request_allowed("192.168.1.51", state, "100.64.0.50", "192.168.1.50") is False
     assert request_allowed("100.64.0.50", state, "100.64.0.50", "192.168.1.50") is False
-
     state["tailscale"] = True
     assert request_allowed("100.64.0.50", state, "100.64.0.50", "192.168.1.50") is True
     assert request_allowed("100.64.0.51", state, "100.64.0.50", "192.168.1.50") is False
     assert request_allowed("100.64.0.50", state, None, "192.168.1.50") is False
 
+
+def test_managed_or_legacy_tailscale_status_drives_admission_and_tls_san(monkeypatch) -> None:
+    monkeypatch.setattr(web, "tailscale_status", lambda: {"ip": "100.64.0.77", "installed": True, "state": "Running"})
+    assert web._tailscale_ip() == "100.64.0.77"
+    assert request_allowed("100.64.0.77", {"enabled": True, "tailscale": True}, web._tailscale_ip(), "192.168.1.2") is True
 
 def test_tailscale_destination_is_not_accepted_as_lan() -> None:
     state = {"enabled": True, "tailscale": False}

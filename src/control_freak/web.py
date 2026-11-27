@@ -27,7 +27,6 @@ from .stateio import locked, opened, read_json, write_json
 from .tailscale import setup as setup_tailscale, status as tailscale_status
 
 STATE_PATH = Path("/userdata/system/control-freak/web.json")
-TAILSCALE = Path("/usr/bin/tailscale")
 CURRENT_PATH = Path("/userdata/system/control-freak/app/current.json")
 HASH = re.compile(r"[0-9a-f]{64}")
 TAILSCALE_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
@@ -40,6 +39,11 @@ DEFAULT_PORT = 8787
 PORT_MIN = 1024
 PORT_MAX = 65535
 PIN_DIGITS = 6
+PIN_KDF = "pbkdf2-sha256"
+PIN_ITERATIONS = 240_000
+SESSION_IDLE_LIFETIME = 30 * 60
+SESSION_ABSOLUTE_LIFETIME = 24 * 60 * 60
+THROTTLE_MAX = 5 * 60
 
 
 def _private_regular(directory_fd: int, name: str) -> bool:
@@ -95,15 +99,20 @@ def ensure_tls(state_path: Path, addresses: list[str]) -> tuple[Path, Path]:
 
 def _disabled_state() -> dict:
     return {
-        "version": 3, "enabled": False, "tailscale": False, "port": DEFAULT_PORT,
-        "pin_salt": "", "pin_hash": "",
+        "version": 4, "enabled": False, "tailscale": False, "port": DEFAULT_PORT,
+        "pin_kdf": PIN_KDF, "pin_iterations": PIN_ITERATIONS, "pin_salt": "", "pin_hash": "",
         "pair_salt": "", "pair_hash": "", "pair_expires": 0,
-        "session_salt": "", "session_hash": "",
+        "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0,
+        "login_failures": 0, "login_blocked_until": 0,
     }
 
 
 def _credential_hash(salt: str, credential: str) -> str:
     return hashlib.sha256(f"{salt}:{credential}".encode()).hexdigest()
+
+
+def _pin_hash(salt: str, pin: str, iterations: int = PIN_ITERATIONS) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), iterations).hex()
 
 
 def _read_state(directory_fd: int, name: str) -> dict:
@@ -112,24 +121,36 @@ def _read_state(directory_fd: int, name: str) -> dict:
     except (OSError, ValueError, json.JSONDecodeError):
         return _disabled_state()
     if isinstance(value, dict) and value.get("version") == 2:
-        legacy = {
+        value = {
             "version": 3, "enabled": value.get("enabled"), "tailscale": value.get("tailscale"),
             "port": DEFAULT_PORT, "pin_salt": "", "pin_hash": "",
             "pair_salt": value.get("pair_salt"), "pair_hash": value.get("pair_hash"),
             "pair_expires": value.get("pair_expires"), "session_salt": value.get("session_salt"),
             "session_hash": value.get("session_hash"),
         }
-        value = legacy
+    if isinstance(value, dict) and value.get("version") == 3:
+        value = {
+            **_disabled_state(), **value, "version": 4,
+            "pin_kdf": "sha256-legacy" if value.get("pin_hash") else PIN_KDF,
+            "pin_iterations": 0 if value.get("pin_hash") else PIN_ITERATIONS,
+            "session_created": 0, "session_seen": 0,
+            "login_failures": 0, "login_blocked_until": 0,
+        }
     if (
         not isinstance(value, dict)
         or set(value) != set(_disabled_state())
         or type(value.get("version")) is not int
-        or value["version"] != 3
+        or value["version"] != 4
         or type(value.get("enabled")) is not bool
         or type(value.get("tailscale")) is not bool
         or type(value.get("port")) is not int
         or not PORT_MIN <= value["port"] <= PORT_MAX
-        or type(value.get("pair_expires")) not in {int, float}
+        or value.get("pin_kdf") not in {PIN_KDF, "sha256-legacy"}
+        or type(value.get("pin_iterations")) is not int
+        or (value["pin_kdf"] == PIN_KDF and value["pin_iterations"] != PIN_ITERATIONS)
+        or (value["pin_kdf"] == "sha256-legacy" and value["pin_iterations"] != 0)
+        or any(type(value.get(key)) not in {int, float} for key in ("pair_expires", "session_created", "session_seen", "login_blocked_until"))
+        or type(value.get("login_failures")) is not int or not 0 <= value["login_failures"] <= 64
         or any(not isinstance(value.get(key), str) for key in ("pin_salt", "pin_hash", "pair_salt", "pair_hash", "session_salt", "session_hash"))
         or any(value.get(key) and not HASH.fullmatch(value[key]) for key in ("pin_hash", "pair_hash", "session_hash"))
         or (value.get("enabled") and not (value["pin_hash"] or value["pair_hash"] or value["session_hash"]))
@@ -157,13 +178,19 @@ def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: boo
         "enabled": enabled,
         "tailscale": enabled and tailscale,
         "port": selected_port,
+        "pin_kdf": PIN_KDF if new_pin else current["pin_kdf"] if enabled else PIN_KDF,
+        "pin_iterations": PIN_ITERATIONS if new_pin else current["pin_iterations"] if enabled else PIN_ITERATIONS,
         "pin_salt": pin_salt,
-        "pin_hash": _credential_hash(pin_salt, new_pin) if new_pin else current["pin_hash"] if enabled else "",
+        "pin_hash": _pin_hash(pin_salt, new_pin) if new_pin else current["pin_hash"] if enabled else "",
         "pair_salt": pair_salt,
         "pair_hash": _credential_hash(pair_salt, pairing_token) if enabled else "",
         "pair_expires": time.time() + PAIRING_LIFETIME if enabled else 0,
-        "session_salt": current["session_salt"] if enabled else "",
-        "session_hash": current["session_hash"] if enabled else "",
+        "session_salt": current["session_salt"] if enabled and not rotate_pin else "",
+        "session_hash": current["session_hash"] if enabled and not rotate_pin else "",
+        "session_created": current["session_created"] if enabled and not rotate_pin else 0,
+        "session_seen": current["session_seen"] if enabled and not rotate_pin else 0,
+        "login_failures": 0 if rotate_pin or not enabled else current["login_failures"],
+        "login_blocked_until": 0 if rotate_pin or not enabled else current["login_blocked_until"],
     }
     write_json(directory_fd, name, state)
     return {**state, "pairing_token": pairing_token, "pin": new_pin}
@@ -202,12 +229,10 @@ def _lan_ip() -> str | None:
 
 
 def _tailscale_ip() -> str | None:
-    if not TAILSCALE.exists():
-        return None
     try:
-        result = subprocess.run([str(TAILSCALE), "ip", "-4"], capture_output=True, text=True, timeout=2, check=False)
-        return str(ipaddress.IPv4Address(result.stdout.strip())) if result.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, ipaddress.AddressValueError):
+        candidate = str(tailscale_status().get("ip", ""))
+        return str(ipaddress.IPv4Address(candidate)) if candidate else None
+    except (OSError, RuntimeError, subprocess.SubprocessError, ipaddress.AddressValueError):
         return None
 
 
@@ -239,7 +264,7 @@ def _page(token: str) -> bytes:
     try:
         tail = tailscale_status()
         tags = ",".join(str(item) for item in tail.get("tags", []))
-        tailscale = f'''<p>State: <strong>{escape(str(tail["state"]))}</strong></p><form method="post" action="/tailscale"><input type="hidden" name="csrf" value="{csrf_token(token)}"><label>Device name<input name="name" maxlength="63" value="{escape(str(tail.get("name") or socket.gethostname()), quote=True)}" required></label><label>Advertised tags<input name="tags" maxlength="639" value="{escape(tags, quote=True)}" placeholder="tag:arcade,tag:batocera"></label><button type="submit">Apply / log in</button></form><p><small>Tags are accepted only when your tailnet ACL permits them. Control Freak never stores an auth key.</small></p>'''
+        tailscale = f'''<p>State: <strong>{escape(str(tail["state"]))}</strong></p><form method="post" action="/tailscale"><input type="hidden" name="csrf" value="{csrf_token(token)}"><label>Device name<input name="name" maxlength="63" value="{escape(str(tail.get("name") or socket.gethostname()), quote=True)}" required></label><label>Advertised tags<input name="tags" maxlength="639" value="{escape(tags, quote=True)}" placeholder="tag:arcade,tag:batocera"></label><button type="submit">Review changes</button></form><p><small>Tags are accepted only when your tailnet ACL permits them. Control Freak never stores an auth key.</small></p>'''
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
         tailscale = "<p>Tailscale status is unavailable.</p>"
     return f"""<!doctype html>
@@ -257,6 +282,7 @@ dt{{color:var(--muted)}} dd{{margin:0;font-weight:700;overflow-wrap:anywhere}} .
 <section><h2>Machine status</h2><dl><div><dt>Machine</dt><dd>{escape(status['machine'])}</dd></div><div><dt>Installed release</dt><dd>{escape(status['release'])}</dd></div><div><dt>Access</dt><dd>Authenticated local session</dd></div></dl></section>
 <section><h2>Blocked audio outputs</h2><p>This is the desired blacklist policy. Mute enforcement can fail independently.</p>{audio}</section>
 <section><h2>Tailscale setup</h2>{tailscale}</section>
+<section><h2>Browser sessions</h2><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Log out this browser</button></form><form method="post" action="/revoke-all"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Revoke all browser sessions</button></form></section>
 </main></body></html>""".encode()
 
 
@@ -270,8 +296,8 @@ def _login_page(message: str = "") -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     state_path: Path
-    login_lock = Lock()
-    login_failures: dict[str, list[float]] = {}
+    confirmation_lock = Lock()
+    tailscale_confirmations: dict[str, tuple[float, str, str, str]] = {}
 
     def log_message(self, format: str, *args) -> None:
         pass
@@ -300,7 +326,22 @@ class Handler(BaseHTTPRequestHandler):
         cookie = next((part.strip().split("=", 1)[1] for part in self.headers.get("Cookie", "").split(";") if part.strip().startswith("cf_session=")), "")
         if not cookie or not state["session_hash"]:
             return ""
-        return cookie if hmac.compare_digest(_credential_hash(state["session_salt"], cookie), state["session_hash"]) else ""
+        now = time.time()
+        with locked(self.state_path) as (directory_fd, name):
+            current = _read_state(directory_fd, name)
+            valid = bool(
+                current["session_hash"]
+                and hmac.compare_digest(_credential_hash(current["session_salt"], cookie), current["session_hash"])
+                and now - current["session_created"] <= SESSION_ABSOLUTE_LIFETIME
+                and now - current["session_seen"] <= SESSION_IDLE_LIFETIME
+            )
+            if not valid:
+                if current["session_hash"] and (now - current["session_created"] > SESSION_ABSOLUTE_LIFETIME or now - current["session_seen"] > SESSION_IDLE_LIFETIME):
+                    write_json(directory_fd, name, {**current, "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0})
+                return ""
+            if now - current["session_seen"] >= 30:
+                write_json(directory_fd, name, {**current, "session_seen": now})
+        return cookie
 
     def do_GET(self) -> None:
         state = read_state(self.state_path)
@@ -330,7 +371,8 @@ class Handler(BaseHTTPRequestHandler):
                 if valid:
                     session = secrets.token_urlsafe(32)
                     salt = secrets.token_hex(16)
-                    state = {**state, "pair_salt": "", "pair_hash": "", "pair_expires": 0, "session_salt": salt, "session_hash": _credential_hash(salt, session)}
+                    now = time.time()
+                    state = {**state, "pair_salt": "", "pair_hash": "", "pair_expires": 0, "session_salt": salt, "session_hash": _credential_hash(salt, session), "session_created": now, "session_seen": now}
                     write_json(directory_fd, name, state)
             if valid:
                 cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
@@ -352,36 +394,34 @@ class Handler(BaseHTTPRequestHandler):
             if not self._allowed(state):
                 self._send(HTTPStatus.FORBIDDEN)
                 return
-            now = time.monotonic()
-            client = self.client_address[0]
-            with self.login_lock:
-                failures = [moment for moment in self.login_failures.get(client, []) if now - moment < 300]
-                self.login_failures[client] = failures
-            if len(failures) >= 5:
-                self._send(HTTPStatus.TOO_MANY_REQUESTS, b"Too many PIN attempts. Try again in five minutes.", "text/plain; charset=utf-8", {"Retry-After": "300"})
-                return
             form = self._form(256)
             supplied = "" if form is None else form.get("pin", [""])[0]
-            if not re.fullmatch(r"[0-9]{6}", supplied) or not state["pin_hash"] or not hmac.compare_digest(_credential_hash(state["pin_salt"], supplied), state["pin_hash"]):
-                with self.login_lock:
-                    self.login_failures.setdefault(client, []).append(now)
-                time.sleep(0.35)
-                self._send(HTTPStatus.UNAUTHORIZED, _login_page("That PIN was not accepted."))
-                return
-            session = secrets.token_urlsafe(32)
-            salt = secrets.token_hex(16)
+            now = time.time()
             with locked(self.state_path) as (directory_fd, name):
                 current = _read_state(directory_fd, name)
-                if current != state:
-                    self._send(HTTPStatus.CONFLICT)
+                if now < current["login_blocked_until"]:
+                    retry = max(1, min(THROTTLE_MAX, int(current["login_blocked_until"] - now + 0.999)))
+                    self._send(HTTPStatus.TOO_MANY_REQUESTS, b"Too many PIN attempts. Try again later.", "text/plain; charset=utf-8", {"Retry-After": str(retry)})
                     return
-                write_json(directory_fd, name, {**current, "session_salt": salt, "session_hash": _credential_hash(salt, session)})
-            with self.login_lock:
-                self.login_failures.pop(client, None)
+                expected = _credential_hash(current["pin_salt"], supplied) if current["pin_kdf"] == "sha256-legacy" else _pin_hash(current["pin_salt"], supplied)
+                valid = bool(re.fullmatch(r"[0-9]{6}", supplied) and current["pin_hash"] and hmac.compare_digest(expected, current["pin_hash"]))
+                if not valid:
+                    failures = min(64, current["login_failures"] + 1)
+                    delay = min(THROTTLE_MAX, 2 ** min(8, max(0, failures - 1)))
+                    write_json(directory_fd, name, {**current, "login_failures": failures, "login_blocked_until": now + delay})
+                else:
+                    session = secrets.token_urlsafe(32)
+                    salt = secrets.token_hex(16)
+                    pin_upgrade = {"pin_kdf": PIN_KDF, "pin_iterations": PIN_ITERATIONS, "pin_hash": _pin_hash(current["pin_salt"], supplied)} if current["pin_kdf"] == "sha256-legacy" else {}
+                    write_json(directory_fd, name, {**current, **pin_upgrade, "session_salt": salt, "session_hash": _credential_hash(salt, session), "session_created": now, "session_seen": now, "login_failures": 0, "login_blocked_until": 0})
+            if not valid:
+                time.sleep(0.25)
+                self._send(HTTPStatus.UNAUTHORIZED, _login_page("That PIN was not accepted."))
+                return
             cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             return
-        if not session or route not in {"/audio", "/tailscale"}:
+        if not session or route not in {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all"}:
             self._send(HTTPStatus.UNAUTHORIZED)
             return
         form = self._form(4096)
@@ -392,9 +432,55 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(supplied, csrf_token(session)):
             self._send(HTTPStatus.BAD_REQUEST)
             return
+        if route in {"/logout", "/revoke-all"}:
+            with locked(self.state_path) as (directory_fd, name):
+                current = _read_state(directory_fd, name)
+                write_json(directory_fd, name, {**current, "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0})
+            self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": "cf_session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"})
+            return
         if route == "/tailscale":
+            name = form.get("name", [""])[0]
+            tags = form.get("tags", [""])[0]
             try:
-                result = setup_tailscale(form.get("name", [""])[0], form.get("tags", [""])[0])
+                # Validation is shared with the eventual privileged operation.
+                from .tailscale import validate_setup
+                selected = validate_setup(name, tags)
+            except ValueError:
+                self._send(HTTPStatus.BAD_REQUEST)
+                return
+            confirmation = secrets.token_urlsafe(24)
+            with self.confirmation_lock:
+                confirmations = type(self).tailscale_confirmations
+                live = sorted(
+                    ((key, value) for key, value in confirmations.items() if value[0] >= time.time()),
+                    key=lambda item: item[1][0],
+                    reverse=True,
+                )[:63]
+                type(self).tailscale_confirmations = dict(live)
+                type(self).tailscale_confirmations[confirmation] = (time.time() + 300, session, name, tags)
+            body = f'''<!doctype html><html><body><main><h1>Confirm Tailscale change</h1><p>Device name: <strong>{escape(name)}</strong></p><p>Advertised tags: <strong>{escape(",".join(selected) or "none")}</strong></p><p><strong>Warning:</strong> applying identity or tag changes can disconnect this appliance. Keep the local controller UI or console available for recovery.</p><form method="post" action="/tailscale/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="confirmation" value="{confirmation}"><input type="hidden" name="name" value="{escape(name, quote=True)}"><input type="hidden" name="tags" value="{escape(tags, quote=True)}"><button type="submit">Apply exact changes</button></form></main></body></html>'''.encode()
+            self._send(HTTPStatus.OK, body)
+            return
+        if route == "/tailscale/apply":
+            confirmation = form.get("confirmation", [""])[0]
+            with self.confirmation_lock:
+                pending = type(self).tailscale_confirmations.pop(confirmation, None)
+            form_name = form.get("name", [""])[0]
+            form_tags = form.get("tags", [""])[0]
+            if pending is None:
+                self._send(HTTPStatus.CONFLICT, b"Tailscale confirmation expired.", "text/plain; charset=utf-8")
+                return
+            expires, expected_session, expected_name, expected_tags = pending
+            if (
+                expires < time.time()
+                or not hmac.compare_digest(expected_session, session)
+                or not hmac.compare_digest(expected_name, form_name)
+                or not hmac.compare_digest(expected_tags, form_tags)
+            ):
+                self._send(HTTPStatus.CONFLICT, b"Tailscale confirmation expired.", "text/plain; charset=utf-8")
+                return
+            try:
+                result = setup_tailscale(form_name, form_tags)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 self._send(HTTPStatus.CONFLICT, b"Tailscale setup could not be applied.", "text/plain; charset=utf-8")
                 return

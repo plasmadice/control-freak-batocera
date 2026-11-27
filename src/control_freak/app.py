@@ -24,9 +24,6 @@ from .updates import UpdateError, cached_notes, check_for_update, daily_check, i
 from .ui import HEIGHT, WIDTH, clear_font_cache, render
 from .web import read_state, update_state as update_web_state
 
-TAILSCALE = Path("/usr/bin/tailscale")
-
-
 ES_INPUT_CONFIG = Path("/userdata/system/configs/emulationstation/es_input.cfg")
 UPDATE_STATE = Path("/userdata/system/control-freak/updates.json")
 NOTES = Path("/userdata/system/control-freak/release-notes")
@@ -193,16 +190,11 @@ def _connection_type(route_text: str | None = None, interfaces: Path = Path("/sy
     return "Network"
 
 
-def _tailscale_ipv4() -> str | None:
-    if not TAILSCALE.exists():
-        return None
+def _tailscale_ipv4(discover=tailscale_status) -> str | None:
     try:
-        result = subprocess.run([str(TAILSCALE), "ip", "-4"], capture_output=True, text=True, timeout=2, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        candidate = str(discover().get("ip", ""))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0:
-        return None
-    candidate = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "")
     try:
         return str(ipaddress.IPv4Address(candidate))
     except ipaddress.AddressValueError:
@@ -248,7 +240,7 @@ def run(windowed: bool = False) -> None:
         tailscale_details = tailscale_status()
         tailscale_address = str(tailscale_details.get("ip") or "") or tailscale_address
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
-        tailscale_details = {"installed": TAILSCALE.exists(), "state": "Unavailable"}
+        tailscale_details = {"installed": False, "state": "Unavailable"}
     web_state_path = Path("/userdata/system/control-freak/web.json")
     web_state = read_state(web_state_path)
     preferences = read_preferences()

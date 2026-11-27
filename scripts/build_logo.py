@@ -6,7 +6,7 @@ from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "assets/control-freak-logo-1.png"
+SOURCE = ROOT / "assets/control-freak-logo-source.png"
 TARGETS = [ROOT / "assets/control-freak-image.png", *(ROOT / f"assets/control-freak-logo-{number}.png" for number in range(1, 7))]
 
 
