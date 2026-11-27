@@ -225,6 +225,55 @@ def test_session_absolute_expiry_applies_even_when_recently_active(tmp_path: Pat
         thread.join(timeout=2)
 
 
+def _clock_state(monkeypatch, tmp_path: Path, now: float = 10_000) -> dict:
+    boot = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(web, "_boot_identity", lambda: boot)
+    monkeypatch.setattr(web.time, "time", lambda: now)
+    state_path = tmp_path / "web.json"
+    update_state(state_path, enabled=True, tailscale=False)
+    state = json.loads(state_path.read_text())
+    state.update({
+        "session_salt": "a" * 32, "session_hash": "b" * 64,
+        "session_created": now, "session_seen": now,
+    })
+    return state
+
+
+def test_clock_policy_revokes_credentials_on_reboot_or_unavailable_boot_identity(monkeypatch, tmp_path: Path) -> None:
+    state = _clock_state(monkeypatch, tmp_path)
+    changed = web._clock_checked(state, now=10_001, boot_id="22222222-2222-4222-8222-222222222222")
+    assert changed["session_hash"] == "" and changed["pair_hash"] == ""
+
+    monkeypatch.setattr(web, "_boot_identity", lambda: None)
+    unavailable = web._clock_checked(state, now=10_001)
+    assert unavailable["session_hash"] == "" and unavailable["pair_hash"] == ""
+
+
+def test_clock_policy_rejects_rollback_and_future_credential_timestamps(monkeypatch, tmp_path: Path) -> None:
+    state = _clock_state(monkeypatch, tmp_path)
+    state["last_wall"] = 11_000
+    assert web._clock_checked(state, now=10_000, boot_id=state["boot_id"])["session_hash"] == ""
+
+    state = _clock_state(monkeypatch, tmp_path)
+    state["session_seen"] = 10_100
+    assert web._clock_checked(state, now=10_000, boot_id=state["boot_id"])["session_hash"] == ""
+    state = _clock_state(monkeypatch, tmp_path)
+    state["pair_expires"] = 10_000 + web.PAIRING_LIFETIME + web.CLOCK_TOLERANCE + 1
+    assert web._clock_checked(state, now=10_000, boot_id=state["boot_id"])["pair_hash"] == ""
+
+
+def test_clock_policy_allows_ordinary_forward_time_and_clamps_throttle(monkeypatch, tmp_path: Path) -> None:
+    state = _clock_state(monkeypatch, tmp_path)
+    state["login_blocked_until"] = 999_999_999
+    checked = web._clock_checked(state, now=10_060, boot_id=state["boot_id"])
+    assert checked["session_hash"] == state["session_hash"]
+    assert checked["pair_hash"] == state["pair_hash"]
+    assert checked["login_blocked_until"] == 10_060 + web.THROTTLE_MAX
+    (tmp_path / "web.json").write_text(json.dumps(state))
+    monkeypatch.setattr(web.time, "time", lambda: 10_060)
+    assert read_state(tmp_path / "web.json")["login_blocked_until"] == 10_060 + web.THROTTLE_MAX
+
+
 def test_legacy_fast_pin_hash_migrates_after_successful_login(tmp_path: Path) -> None:
     state_path = tmp_path / "web.json"
     current = update_state(state_path, enabled=True, tailscale=False)

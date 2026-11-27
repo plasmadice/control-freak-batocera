@@ -29,6 +29,7 @@ MAX_SIGNATURE_BYTES = 16 * 1024
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+GIT_TREE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 
@@ -207,7 +208,7 @@ def verify_metadata(statement: bytes, signature: bytes, public_key: bytes, asset
         value = json.loads(statement)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise UpdateError("Invalid signed update metadata") from exc
-    if not isinstance(value, dict) or set(value) != {"version", "release_id", "channel", "sequence", "artifact", "compatibility", "notes", "runtime", "files"} or type(value.get("version")) is not int or value["version"] != 1 or type(value.get("release_id")) is not str or not RELEASE_ID.fullmatch(value["release_id"]) or value.get("channel") not in {"stable", "nightly"} or type(value.get("sequence")) is not int or value["sequence"] < 1 or type(value.get("notes")) is not str or len(value["notes"].encode()) > 16384:
+    if not isinstance(value, dict) or set(value) != {"version", "release_id", "channel", "sequence", "artifact", "compatibility", "notes", "runtime", "files"} or type(value.get("version")) is not int or value["version"] not in {1, 2} or type(value.get("release_id")) is not str or not RELEASE_ID.fullmatch(value["release_id"]) or value.get("channel") not in {"stable", "nightly"} or type(value.get("sequence")) is not int or value["sequence"] < 1 or type(value.get("notes")) is not str or len(value["notes"].encode()) > 16384:
         raise UpdateError("Invalid signed update metadata")
     if statement != _canonical(value):
         raise UpdateError("Update metadata is not canonical")
@@ -220,14 +221,41 @@ def verify_metadata(statement: bytes, signature: bytes, public_key: bytes, asset
         raise UpdateError("Invalid update compatibility")
     if not (3, 12) <= python_version < (3, 15) or batocera_version not in compatibility["batocera"]:
         raise UpdateError("This release is not compatible with this system")
-    if not isinstance(runtime, dict) or set(runtime) != {"trust_sha256"} or type(runtime.get("trust_sha256")) is not str or not SHA256.fullmatch(runtime["trust_sha256"]):
+    if not isinstance(runtime, dict) or type(runtime.get("trust_sha256")) is not str or not SHA256.fullmatch(runtime["trust_sha256"]):
         raise UpdateError("Invalid runtime trust relationship")
+    if value["version"] == 1:
+        if set(runtime) != {"trust_sha256"}:
+            raise UpdateError("Invalid runtime trust relationship")
+    else:
+        tailscale = runtime.get("tailscale")
+        archives = tailscale.get("archives") if isinstance(tailscale, dict) else None
+        if (
+            set(runtime) != {"trust_sha256", "source_tree", "inputs_sha256", "tailscale"}
+            or type(runtime.get("source_tree")) is not str
+            or not GIT_TREE.fullmatch(runtime["source_tree"])
+            or type(runtime.get("inputs_sha256")) is not str
+            or not SHA256.fullmatch(runtime["inputs_sha256"])
+            or not isinstance(tailscale, dict)
+            or set(tailscale) != {"policy", "version", "archives"}
+            or tailscale.get("policy") != "signed-source-pinned-version-and-architecture-sha256"
+            or type(tailscale.get("version")) is not str
+            or not RELEASE_ID.fullmatch(tailscale["version"])
+            or not isinstance(archives, dict)
+            or set(archives) != {"amd64", "arm64", "arm"}
+            or any(type(item) is not str or not SHA256.fullmatch(item) for item in archives.values())
+        ):
+            raise UpdateError("Invalid runtime trust relationship")
     if not isinstance(value.get("files"), list) or not value["files"] or len(value["files"]) > 512:
         raise UpdateError("Invalid signed package files")
     files = [_file_entry(item) for item in value["files"]]
     paths = [item["path"] for item in files]
     if len(paths) != len(set(paths)) or sum(item["size"] for item in files) > MAX_EXPANDED_BYTES:
         raise UpdateError("Invalid signed package files")
+    if value["version"] == 2 and (
+        runtime["inputs_sha256"] != hashlib.sha256(_canonical({"files": files})).hexdigest()
+        or "control-freak-release/src/control_freak/tailscale.py" not in paths
+    ):
+        raise UpdateError("Invalid runtime trust relationship")
     asset_map = {item["name"]: item for item in assets} if isinstance(assets, list) else {}
     if set(asset_map) != {METADATA_NAME, SIGNATURE_NAME, ARTIFACT_NAME} or asset_map[ARTIFACT_NAME].get("size") != artifact["size"]:
         raise UpdateError("Signed metadata does not match GitHub artifact")

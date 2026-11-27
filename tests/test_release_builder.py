@@ -6,6 +6,7 @@ import zipfile
 import pytest
 
 from scripts.build_release import build_release
+from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
 
@@ -42,6 +43,10 @@ def release_source(tmp_path: Path) -> Path:
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    (source / "src/control_freak/tailscale.py").write_text(
+        'PINNED_VERSION = "1.2.3"\n'
+        f'PINNED_SHA256 = {{"amd64": {"a" * 64!r}, "arm64": {"b" * 64!r}, "arm": {"c" * 64!r}}}\n'
+    )
     return source
 
 
@@ -54,8 +59,17 @@ def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(
     assert first[0].read_bytes() == second[0].read_bytes()
     assert first[1].read_bytes() == second[1].read_bytes()
     value = json.loads(first[1].read_text())
+    assert value["version"] == 2
     assert value["sequence"] == 9
     assert value["runtime"]["trust_sha256"]
+    assert len(value["runtime"]["source_tree"]) == 40
+    assert value["runtime"]["tailscale"] == {
+        "policy": "signed-source-pinned-version-and-architecture-sha256",
+        "version": "1.2.3",
+        "archives": {"amd64": "a" * 64, "arm64": "b" * 64, "arm": "c" * 64},
+    }
+    canonical_inputs = (json.dumps({"files": value["files"]}, indent=2, sort_keys=True) + "\n").encode()
+    assert value["runtime"]["inputs_sha256"] == __import__("hashlib").sha256(canonical_inputs).hexdigest()
     with zipfile.ZipFile(first[0]) as archive:
         assert set(archive.namelist()) == {item["path"] for item in value["files"]}
         assert "control-freak-release/deploy/control-freak.pygame" in archive.namelist()
@@ -99,3 +113,13 @@ def test_release_builder_rejects_invalid_batocera_compatibility(tmp_path: Path, 
 def test_release_builder_requires_positive_sequence(tmp_path: Path, sequence: int) -> None:
     with pytest.raises(ValueError, match="metadata"):
         build_release(release_source(tmp_path), tmp_path / "output", "1.2.3", "stable", ["43"], sequence, "Notes")
+
+
+def test_runtime_trust_candidate_is_canonical_and_covers_tailscale(tmp_path: Path) -> None:
+    source = Path(__file__).parents[1]
+    candidate = build_candidate(source, tmp_path / "release-trust.json")
+    value = json.loads(candidate.read_text())
+
+    assert candidate.read_bytes() == (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    assert "control_freak/tailscale.py" in {item["path"] for item in value["files"]}
+    assert value["service"]["mode"] == 0o755

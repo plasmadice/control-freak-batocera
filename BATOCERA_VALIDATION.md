@@ -22,4 +22,4 @@ These checks require Haku's disposable Batocera 43/44 appliance. They are intent
 
 1. Upgrade from the last signed release and verify both native and dedicated EmulationStation registration strategies retain unrelated games and play metadata.
 2. Confirm the EmulationStation tile and installed package art show only the CF mark with no spelled-out wordmark.
-3. Exercise both uninstall choices from the controller UI. **Keep configuration** must allow a later reinstall to recover settings. **Remove everything** must delete the dedicated Control Freak state tree and must refuse symlinked, foreign-owned, or writable trust-boundary paths.
+3. Exercise both uninstall choices from the controller UI. **Keep configuration** must allow a later reinstall to recover settings. **Remove everything** must delete configuration and managed Tailscale data while retaining only the private lifecycle lock/state directory needed to serialize safe reinstall and recovery; it must refuse symlinked, foreign-owned, or writable trust-boundary paths.

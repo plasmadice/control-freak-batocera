@@ -108,6 +108,30 @@ def test_signed_metadata_is_canonical_exact_and_binds_api_artifact(monkeypatch: 
         updates.verify_metadata(statement, b"signature", b"key", changed["assets"], python_version=(3, 12), batocera_version="43")
 
 
+def test_version_two_metadata_binds_tree_inputs_and_tailscale_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
+    value = metadata(files=[
+        {"path": "control-freak-release/deploy/install_batocera.py", "size": 4, "sha256": "c" * 64, "mode": 0o644},
+        {"path": "control-freak-release/src/control_freak/tailscale.py", "size": 5, "sha256": "d" * 64, "mode": 0o644},
+    ])
+    value["version"] = 2
+    value["runtime"] = {
+        "trust_sha256": "b" * 64,
+        "source_tree": "e" * 40,
+        "inputs_sha256": hashlib.sha256(canonical({"files": value["files"]})).hexdigest(),
+        "tailscale": {
+            "policy": "signed-source-pinned-version-and-architecture-sha256",
+            "version": "1.104.7",
+            "archives": {"amd64": "1" * 64, "arm64": "2" * 64, "arm": "3" * 64},
+        },
+    }
+    monkeypatch.setattr(updates, "verify_signature", lambda *_args: True)
+
+    assert updates.verify_metadata(canonical(value), b"signature", b"key", release("v1.2.3", False)["assets"], python_version=(3, 12), batocera_version="43")["version"] == 2
+    value["runtime"]["tailscale"]["archives"]["amd64"] = "x" * 64
+    with pytest.raises(updates.UpdateError, match="runtime trust"):
+        updates.verify_metadata(canonical(value), b"signature", b"key", release("v1.2.3", False)["assets"], python_version=(3, 12), batocera_version="43")
+
+
 def test_signed_metadata_accepts_target_python_314_and_rejects_315(monkeypatch: pytest.MonkeyPatch) -> None:
     value = metadata()
     statement = canonical(value)

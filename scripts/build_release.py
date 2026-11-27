@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import zipfile
 
 ARTIFACT = "control-freak-release.zip"
 METADATA = "control-freak-release.json"
 RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+GIT_TREE = re.compile(r"[0-9a-f]{40}")
 PACKAGE_FILES = (
     "__init__.py", "app.py", "audio.py", "input.py", "model.py", "preferences.py", "runtime.py",
     "service.py", "stateio.py", "tailscale.py", "text.py", "ui.py", "updates.py", "web.py",
@@ -45,6 +48,31 @@ def _sources(source: Path) -> list[Path]:
     return paths
 
 
+def _source_tree(source: Path, files: list[dict]) -> str:
+    result = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True, check=False)
+    candidate = result.stdout.strip()
+    if result.returncode == 0 and GIT_TREE.fullmatch(candidate):
+        top = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
+        dirty = subprocess.run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True, check=False)
+        if top.returncode or Path(top.stdout.strip()).resolve() != source or dirty.returncode or dirty.stdout:
+            raise RuntimeError("release source must be the clean final Git tree")
+        return candidate
+    # Test/source exports without .git still receive a deterministic tree identity.
+    return hashlib.sha1(_canonical({"files": files}), usedforsecurity=False).hexdigest()
+
+
+def _tailscale_provenance(source: Path) -> dict:
+    module = ast.parse((source / "src/control_freak/tailscale.py").read_text())
+    constants: dict[str, object] = {}
+    for node in module.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in {"PINNED_VERSION", "PINNED_SHA256"}:
+            constants[node.targets[0].id] = ast.literal_eval(node.value)
+    version, archives = constants.get("PINNED_VERSION"), constants.get("PINNED_SHA256")
+    if not isinstance(version, str) or not RELEASE_ID.fullmatch(version) or not isinstance(archives, dict) or set(archives) != {"amd64", "arm64", "arm"} or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in archives.values()):
+        raise RuntimeError("invalid pinned Tailscale provenance policy")
+    return {"policy": "signed-source-pinned-version-and-architecture-sha256", "version": version, "archives": archives}
+
+
 def build_release(source: Path, output: Path, release_id: str, channel: str, batocera: list[str], sequence: int, notes: str) -> tuple[Path, Path]:
     if not RELEASE_ID.fullmatch(release_id) or channel not in {"stable", "nightly"} or not batocera or len(batocera) != len(set(batocera)) or set(batocera) - {"43", "44"} or type(sequence) is not int or sequence < 1 or len(notes.encode()) > 16384:
         raise ValueError("invalid release metadata")
@@ -66,15 +94,21 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
             files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
     artifact_data = artifact.read_bytes()
     trust = (source / "deploy/release-trust.json").read_bytes()
+    inputs_sha256 = hashlib.sha256(_canonical({"files": files})).hexdigest()
     value = {
-        "version": 1,
+        "version": 2,
         "release_id": release_id,
         "channel": channel,
         "sequence": sequence,
         "artifact": {"filename": ARTIFACT, "size": len(artifact_data), "sha256": hashlib.sha256(artifact_data).hexdigest()},
         "compatibility": {"python": ">=3.12,<3.15", "batocera": batocera},
         "notes": notes,
-        "runtime": {"trust_sha256": hashlib.sha256(trust).hexdigest()},
+        "runtime": {
+            "trust_sha256": hashlib.sha256(trust).hexdigest(),
+            "source_tree": _source_tree(source, files),
+            "inputs_sha256": inputs_sha256,
+            "tailscale": _tailscale_provenance(source),
+        },
         "files": files,
     }
     metadata = output / METADATA

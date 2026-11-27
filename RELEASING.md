@@ -4,7 +4,14 @@ Forgejo remains source of truth. GitHub Releases at `plasmadice/control-freak-ba
 
 ## 1. Freeze and verify
 
-Run the full tests, Pyright, compileall, and diff checks. Regenerate the existing runtime trust statement/signature only after the release tree is frozen, using the BWS-controlled signing key outside GitHub.
+Run the full tests, Pyright, compileall, and diff checks. After the release tree is frozen, generate the canonical unsigned runtime-trust input without modifying the checked-in gate:
+
+```bash
+python3 scripts/build_runtime_trust.py \
+  --source . --output /secure/staging/release-trust.json
+```
+
+Hermes must sign that exact file with the BWS-controlled key outside GitHub, verify the detached signature, and update both `deploy/release-trust.json` and `deploy/release-trust.sig` together. Rerun the complete suite; the repository trust test must pass before proceeding.
 
 ## 2. Build deterministic inputs
 
@@ -15,7 +22,7 @@ python3 scripts/build_release.py \
   --batocera 43 44 --sequence 1 --notes-file release-notes.txt
 ```
 
-This creates deterministic `control-freak-release.zip` and canonical `control-freak-release.json`. Repeating the command from identical bytes produces identical outputs.
+This creates deterministic `control-freak-release.zip` and canonical version-2 `control-freak-release.json`. The metadata binds every packaged runtime/art/installer input, the clean Git tree, the runtime-trust statement, and the signed-source Tailscale pin policy. Repeating the command from identical bytes produces identical outputs.
 
 ## 3. Sign externally
 

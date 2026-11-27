@@ -152,7 +152,8 @@ def test_uninstall_remove_everything_purges_inside_same_lifecycle(tmp_path: Path
     assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
 
 
-def test_purge_failure_restores_data_and_prior_tailscale_state(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("enabled", "running"), [(True, True), (False, True), (False, False)])
+def test_purge_failure_restores_data_and_prior_tailscale_state(tmp_path: Path, monkeypatch, enabled: bool, running: bool) -> None:
     state = tmp_path / installer.APP_PARENT_REL
     state.mkdir(parents=True)
     state.chmod(0o755)
@@ -163,7 +164,8 @@ def test_purge_failure_restores_data_and_prior_tailscale_state(tmp_path: Path, m
     service.parent.chmod(0o700)
     service.write_text(installer.TAILSCALE_SERVICE)
     service.chmod(0o755)
-    service_state = {"enabled": True, "running": True}
+    service_state = {"enabled": enabled, "running": running}
+    failed = False
 
     def run(command, **_kwargs):
         action = command[1]
@@ -171,21 +173,27 @@ def test_purge_failure_restores_data_and_prior_tailscale_state(tmp_path: Path, m
             return SimpleNamespace(returncode=0, stdout=f"{installer.TAILSCALE_SERVICE_NAME};{'*' if service_state['enabled'] else '-'}\n")
         if action == "status":
             return SimpleNamespace(returncode=0 if service_state["running"] else 1)
-        if action == "disable" and service_state["enabled"]:
+        nonlocal failed
+        if action == "stop" and not failed:
+            failed = True
             return SimpleNamespace(returncode=1)
         if action == "enable":
             service_state["enabled"] = True
+        if action == "disable":
+            service_state["enabled"] = False
         if action == "start":
             service_state["running"] = True
+        if action == "stop":
+            service_state["running"] = False
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(installer.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="disable"):
+    with pytest.raises(RuntimeError, match="stop"):
         purge_data(tmp_path)
 
     assert (state / "web.json").read_text() == "important"
     assert service.read_text() == installer.TAILSCALE_SERVICE
-    assert service_state == {"enabled": True, "running": True}
+    assert service_state == {"enabled": enabled, "running": running}
     assert not (state / installer.PURGE_JOURNAL).exists()
 
 
@@ -206,6 +214,201 @@ def test_interrupted_purge_rolls_forward_under_lifecycle_lock(tmp_path: Path) ->
 
     assert purge_data(tmp_path) == []
     assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
+
+
+@pytest.mark.parametrize(
+    ("phase", "location", "quarantine_exists"),
+    [
+        ("prepared", "root", False),
+        ("prepared", "root", True),
+        ("moving", "root", True),
+        ("service", "quarantine", True),
+        ("completed", "quarantine", True),
+        ("completed", "absent", False),
+    ],
+)
+def test_purge_recovery_is_idempotent_at_every_journal_transition(tmp_path: Path, phase: str, location: str, quarantine_exists: bool) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (tmp_path / "system").chmod(0o755)
+    quarantine = ".purge-" + "b" * 24
+    if quarantine_exists:
+        (state / quarantine).mkdir(mode=0o700)
+    if location == "root":
+        (state / "web.json").write_text("secret")
+    elif location == "quarantine":
+        (state / quarantine / "web.json").write_text("secret")
+    journal = {
+        "version": 2, "phase": phase, "quarantine": quarantine, "names": ["web.json"],
+        "service": False, "enabled": False, "running": False,
+    }
+    (state / installer.PURGE_JOURNAL).write_bytes(installer._json_bytes(journal))
+    (state / installer.PURGE_JOURNAL).chmod(0o600)
+
+    assert purge_data(tmp_path) == []
+    assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
+
+
+def test_purge_recovery_clears_durable_empty_quarantine_created_before_journal(tmp_path: Path) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (tmp_path / "system").chmod(0o755)
+    (state / (".purge-" + "c" * 24)).mkdir(mode=0o700)
+    (state / "web.json").write_text("data")
+
+    purge_data(tmp_path)
+
+    assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
+
+
+@pytest.mark.parametrize(("enabled", "running"), [(True, True), (False, True), (False, False)])
+def test_purge_preserves_exact_service_state_until_success(tmp_path: Path, monkeypatch, enabled: bool, running: bool) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (state / "web.json").write_text("data")
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.parent.mkdir(parents=True)
+    (tmp_path / "system").chmod(0o755)
+    service.parent.chmod(0o700)
+    service.write_text(installer.TAILSCALE_SERVICE)
+    service.chmod(0o755)
+    snapshot = {"enabled": enabled, "running": running}
+
+    def run(command, **_kwargs):
+        action = command[1]
+        if action == "list":
+            return SimpleNamespace(returncode=0, stdout=f"{installer.TAILSCALE_SERVICE_NAME};{'*' if snapshot['enabled'] else '-'}\n")
+        if action == "status":
+            return SimpleNamespace(returncode=0 if snapshot["running"] else 1)
+        if action == "disable":
+            snapshot["enabled"] = False
+        elif action == "stop":
+            snapshot["running"] = False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    purge_data(tmp_path)
+    assert snapshot == {"enabled": False, "running": False}
+
+
+@pytest.mark.parametrize("failure", ["list", "status", "malformed", "duplicate"])
+def test_purge_aborts_before_mutation_when_service_state_is_unverifiable(tmp_path: Path, monkeypatch, failure: str) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (state / "web.json").write_text("data")
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.parent.mkdir(parents=True)
+    (tmp_path / "system").chmod(0o755)
+    service.parent.chmod(0o700)
+    service.write_text(installer.TAILSCALE_SERVICE)
+    service.chmod(0o755)
+
+    def run(command, **_kwargs):
+        if command[1] == "list":
+            if failure == "list":
+                return SimpleNamespace(returncode=1, stdout="")
+            if failure == "malformed":
+                return SimpleNamespace(returncode=0, stdout=f"{installer.TAILSCALE_SERVICE_NAME};?\n")
+            rows = f"{installer.TAILSCALE_SERVICE_NAME};*\n"
+            if failure == "duplicate":
+                rows += f"{installer.TAILSCALE_SERVICE_NAME};-\n"
+            return SimpleNamespace(returncode=0, stdout=rows)
+        return SimpleNamespace(returncode=2 if failure == "status" else 0)
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    with pytest.raises(RuntimeError):
+        purge_data(tmp_path)
+    assert (state / "web.json").read_text() == "data"
+    assert service.exists()
+
+
+def test_remove_everything_accepts_exact_predecessor_service_before_app_mutation(tmp_path: Path, source_root: Path, monkeypatch) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    state = tmp_path / installer.APP_PARENT_REL
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.write_text(installer.LEGACY_TAILSCALE_SERVICE)
+    service.chmod(0o755)
+    service_state = {"enabled": True, "running": True}
+
+    def run(command, **_kwargs):
+        action = command[1]
+        if action == "list":
+            return SimpleNamespace(returncode=0, stdout=f"{installer.TAILSCALE_SERVICE_NAME};{'*' if service_state['enabled'] else '-'}\n")
+        if action == "status":
+            return SimpleNamespace(returncode=0 if service_state["running"] else 1)
+        if action == "disable":
+            service_state["enabled"] = False
+        elif action == "stop":
+            service_state["running"] = False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    uninstall(tmp_path, purge=True)
+    assert not (state / "app").exists()
+    assert not service.exists()
+
+
+def test_remove_everything_rejects_unknown_service_before_app_mutation(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.write_text("unknown")
+    service.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="unknown managed Tailscale service"):
+        uninstall(tmp_path, purge=True)
+    assert app(tmp_path).is_dir()
+
+
+def test_upgrade_migrates_exact_predecessor_tailscale_service_with_rollback_and_retry(tmp_path: Path, source_root: Path, monkeypatch) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.write_text(installer.LEGACY_TAILSCALE_SERVICE)
+    service.chmod(0o755)
+    state = {"enabled": False, "running": True}
+
+    def run(command, **_kwargs):
+        if command[1:3] == ["list", "user"]:
+            return SimpleNamespace(returncode=0, stdout=f"{installer.TAILSCALE_SERVICE_NAME};{'*' if state['enabled'] else '-'}\n")
+        if command[1:3] == ["status", installer.TAILSCALE_SERVICE_NAME]:
+            return SimpleNamespace(returncode=0 if state["running"] else 1)
+        action = command[1]
+        if command[-1] == installer.TAILSCALE_SERVICE_NAME:
+            if action == "enable":
+                state["enabled"] = True
+            elif action == "disable":
+                state["enabled"] = False
+            elif action == "start":
+                state["running"] = True
+            elif action == "stop":
+                state["running"] = False
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    replace = installer._replace_tailscale_service
+    failed = False
+
+    def fail_once(directory_fd, data):
+        nonlocal failed
+        replace(directory_fd, data)
+        if data == installer.TAILSCALE_SERVICE.encode() and not failed:
+            failed = True
+            raise RuntimeError("simulated migration interruption")
+
+    monkeypatch.setattr(installer, "_replace_tailscale_service", fail_once)
+    with pytest.raises(RuntimeError, match="simulated migration interruption"):
+        install(tmp_path, source_root, "two", "stable")
+    assert service.read_text() == installer.LEGACY_TAILSCALE_SERVICE
+    assert state == {"enabled": False, "running": True}
+    assert current(tmp_path)["release_id"] == "one"
+
+    install(tmp_path, source_root, "two", "stable")
+    assert service.read_text() == installer.TAILSCALE_SERVICE
+    assert state == {"enabled": False, "running": True}
+    assert current(tmp_path)["release_id"] == "two"
 
 
 def test_verified_predecessor_can_be_rolled_back_through_activation_journal(tmp_path: Path, source_root: Path) -> None:

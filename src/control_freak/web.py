@@ -7,6 +7,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 
 from pathlib import Path
@@ -44,6 +45,9 @@ PIN_ITERATIONS = 240_000
 SESSION_IDLE_LIFETIME = 30 * 60
 SESSION_ABSOLUTE_LIFETIME = 24 * 60 * 60
 THROTTLE_MAX = 5 * 60
+CLOCK_TOLERANCE = 5
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def _private_regular(directory_fd: int, name: str) -> bool:
@@ -99,11 +103,12 @@ def ensure_tls(state_path: Path, addresses: list[str]) -> tuple[Path, Path]:
 
 def _disabled_state() -> dict:
     return {
-        "version": 4, "enabled": False, "tailscale": False, "port": DEFAULT_PORT,
+        "version": 5, "enabled": False, "tailscale": False, "port": DEFAULT_PORT,
         "pin_kdf": PIN_KDF, "pin_iterations": PIN_ITERATIONS, "pin_salt": "", "pin_hash": "",
         "pair_salt": "", "pair_hash": "", "pair_expires": 0,
         "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0,
         "login_failures": 0, "login_blocked_until": 0,
+        "last_wall": 0, "boot_id": "",
     }
 
 
@@ -136,11 +141,13 @@ def _read_state(directory_fd: int, name: str) -> dict:
             "session_created": 0, "session_seen": 0,
             "login_failures": 0, "login_blocked_until": 0,
         }
+    if isinstance(value, dict) and value.get("version") == 4:
+        value = {**value, "version": 5, "last_wall": 0, "boot_id": ""}
     if (
         not isinstance(value, dict)
         or set(value) != set(_disabled_state())
         or type(value.get("version")) is not int
-        or value["version"] != 4
+        or value["version"] != 5
         or type(value.get("enabled")) is not bool
         or type(value.get("tailscale")) is not bool
         or type(value.get("port")) is not int
@@ -149,7 +156,11 @@ def _read_state(directory_fd: int, name: str) -> dict:
         or type(value.get("pin_iterations")) is not int
         or (value["pin_kdf"] == PIN_KDF and value["pin_iterations"] != PIN_ITERATIONS)
         or (value["pin_kdf"] == "sha256-legacy" and value["pin_iterations"] != 0)
-        or any(type(value.get(key)) not in {int, float} for key in ("pair_expires", "session_created", "session_seen", "login_blocked_until"))
+        or any(type(value.get(key)) not in {int, float} for key in ("pair_expires", "session_created", "session_seen", "login_blocked_until", "last_wall"))
+        or any(not math.isfinite(value.get(key, 0)) for key in ("pair_expires", "session_created", "session_seen", "login_blocked_until", "last_wall"))
+        or any(value.get(key, 0) < 0 for key in ("pair_expires", "session_created", "session_seen", "login_blocked_until", "last_wall"))
+        or not isinstance(value.get("boot_id"), str)
+        or bool(value.get("boot_id")) and not BOOT_ID.fullmatch(value["boot_id"])
         or type(value.get("login_failures")) is not int or not 0 <= value["login_failures"] <= 64
         or any(not isinstance(value.get(key), str) for key in ("pin_salt", "pin_hash", "pair_salt", "pair_hash", "session_salt", "session_hash"))
         or any(value.get(key) and not HASH.fullmatch(value[key]) for key in ("pin_hash", "pair_hash", "session_hash"))
@@ -159,13 +170,53 @@ def _read_state(directory_fd: int, name: str) -> dict:
     return value
 
 
+def _boot_identity() -> str | None:
+    try:
+        value = BOOT_ID_PATH.read_text().strip().lower()
+    except OSError:
+        return None
+    return value if BOOT_ID.fullmatch(value) else None
+
+
+def _clock_checked(state: dict, *, now: float | None = None, boot_id: str | None = None) -> dict:
+    current = time.time() if now is None else now
+    boot = _boot_identity() if boot_id is None else boot_id
+    trusted_continuity = bool(boot and state["boot_id"] == boot and state["last_wall"] <= current + CLOCK_TOLERANCE)
+    credential_future = (
+        state["session_created"] > current + CLOCK_TOLERANCE
+        or state["session_seen"] > current + CLOCK_TOLERANCE
+        or state["session_seen"] < state["session_created"]
+        or state["pair_expires"] > current + PAIRING_LIFETIME + CLOCK_TOLERANCE
+    )
+    result = dict(state)
+    if not trusted_continuity or credential_future:
+        result.update({
+            "pair_salt": "", "pair_hash": "", "pair_expires": 0,
+            "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0,
+        })
+    result["login_blocked_until"] = min(max(0, result["login_blocked_until"]), current + THROTTLE_MAX)
+    result["last_wall"] = current
+    result["boot_id"] = boot or ""
+    return result
+
+
+def _locked_state(directory_fd: int, name: str) -> dict:
+    current = _read_state(directory_fd, name)
+    checked = _clock_checked(current)
+    if checked != current:
+        write_json(directory_fd, name, checked)
+    return checked
+
+
 def read_state(path: Path) -> dict:
     with opened(path) as (directory_fd, name):
-        return _read_state(directory_fd, name)
+        return _clock_checked(_read_state(directory_fd, name))
 
 
 def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: bool, port: int | None = None, rotate_pin: bool = False) -> dict:
-    current = _read_state(directory_fd, name)
+    current = _clock_checked(_read_state(directory_fd, name))
+    now = time.time()
+    boot_id = _boot_identity() or ""
     selected_port = current["port"] if port is None else port
     if type(selected_port) is not int or not PORT_MIN <= selected_port <= PORT_MAX:
         raise ValueError("Web app port must be between 1024 and 65535")
@@ -184,13 +235,15 @@ def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: boo
         "pin_hash": _pin_hash(pin_salt, new_pin) if new_pin else current["pin_hash"] if enabled else "",
         "pair_salt": pair_salt,
         "pair_hash": _credential_hash(pair_salt, pairing_token) if enabled else "",
-        "pair_expires": time.time() + PAIRING_LIFETIME if enabled else 0,
+        "pair_expires": now + PAIRING_LIFETIME if enabled else 0,
         "session_salt": current["session_salt"] if enabled and not rotate_pin else "",
         "session_hash": current["session_hash"] if enabled and not rotate_pin else "",
         "session_created": current["session_created"] if enabled and not rotate_pin else 0,
         "session_seen": current["session_seen"] if enabled and not rotate_pin else 0,
         "login_failures": 0 if rotate_pin or not enabled else current["login_failures"],
         "login_blocked_until": 0 if rotate_pin or not enabled else current["login_blocked_until"],
+        "last_wall": now,
+        "boot_id": boot_id,
     }
     write_json(directory_fd, name, state)
     return {**state, "pairing_token": pairing_token, "pin": new_pin}
@@ -328,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         now = time.time()
         with locked(self.state_path) as (directory_fd, name):
-            current = _read_state(directory_fd, name)
+            current = _locked_state(directory_fd, name)
             valid = bool(
                 current["session_hash"]
                 and hmac.compare_digest(_credential_hash(current["session_salt"], cookie), current["session_hash"])
@@ -363,7 +416,7 @@ class Handler(BaseHTTPRequestHandler):
             supplied = parse_qs(route.query).get("token", [""])[0]
             session = ""
             with locked(self.state_path) as (directory_fd, name):
-                state = _read_state(directory_fd, name)
+                state = _locked_state(directory_fd, name)
                 valid = bool(
                     supplied and state["pair_hash"] and time.time() <= state["pair_expires"]
                     and hmac.compare_digest(_credential_hash(state["pair_salt"], supplied), state["pair_hash"])
@@ -398,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
             supplied = "" if form is None else form.get("pin", [""])[0]
             now = time.time()
             with locked(self.state_path) as (directory_fd, name):
-                current = _read_state(directory_fd, name)
+                current = _locked_state(directory_fd, name)
                 if now < current["login_blocked_until"]:
                     retry = max(1, min(THROTTLE_MAX, int(current["login_blocked_until"] - now + 0.999)))
                     self._send(HTTPStatus.TOO_MANY_REQUESTS, b"Too many PIN attempts. Try again later.", "text/plain; charset=utf-8", {"Retry-After": str(retry)})
@@ -434,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route in {"/logout", "/revoke-all"}:
             with locked(self.state_path) as (directory_fd, name):
-                current = _read_state(directory_fd, name)
+                current = _locked_state(directory_fd, name)
                 write_json(directory_fd, name, {**current, "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0})
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": "cf_session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"})
             return

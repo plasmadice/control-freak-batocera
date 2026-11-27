@@ -99,6 +99,18 @@ status) start-stop-daemon -K -t -q -p "$PID" -x "$DAEMON" ;;
 *) exit 2 ;;
 esac
 """
+LEGACY_TAILSCALE_SERVICE = """#!/bin/sh
+DAEMON=/userdata/system/control-freak/tailscale/tailscaled
+STATE=/userdata/system/control-freak/tailscale/state
+PID=/var/run/control-freak-tailscaled.pid
+case "$1" in
+start) mkdir -p "$STATE" /var/run/tailscale; start-stop-daemon -S -q -b -m -p "$PID" -x "$DAEMON" -- --state="$STATE/tailscaled.state" --socket=/var/run/tailscale/tailscaled.sock ;;
+stop) start-stop-daemon -K -q -p "$PID" --remove-pidfile ;;
+restart) "$0" stop; "$0" start ;;
+status) test -s "$PID" && kill -0 "$(cat "$PID")" ;;
+*) exit 2 ;;
+esac
+"""
 SYSTEMS_OVERLAY = """<?xml version="1.0"?>
 <systemList/>
 """
@@ -494,6 +506,21 @@ def _strict_relative(value: object) -> PurePosixPath:
     return path
 
 
+def _release_trust_candidate(source: Path, files: list[dict]) -> bytes:
+    service = _service_bytes(source, Path("/userdata"))
+    source_files = [
+        {"path": relative, "sha256": checksum(source / relative), "mode": mode}
+        for relative, mode in TRUSTED_SOURCE_FILES.items()
+    ]
+    expected = {
+        "version": 2,
+        "files": files,
+        "service": {"sha256": hashlib.sha256(service).hexdigest(), "mode": SERVICE_MODE},
+        "source": source_files,
+    }
+    return _json_bytes(expected)
+
+
 def _release_trust(source: Path, files: list[dict]) -> tuple[bytes, bytes]:
     statement_path = source / "deploy/release-trust.json"
     signature_path = source / "deploy/release-trust.sig"
@@ -509,17 +536,7 @@ def _release_trust(source: Path, files: list[dict]) -> tuple[bytes, bytes]:
         parsed = json.loads(statement)
     except json.JSONDecodeError as exc:
         raise RuntimeError("Invalid release trust statement") from exc
-    service = _service_bytes(source, Path("/userdata"))
-    source_files = [
-        {"path": relative, "sha256": checksum(source / relative), "mode": mode}
-        for relative, mode in TRUSTED_SOURCE_FILES.items()
-    ]
-    expected = {
-        "version": 2,
-        "files": files,
-        "service": {"sha256": hashlib.sha256(service).hexdigest(), "mode": SERVICE_MODE},
-        "source": source_files,
-    }
+    expected = json.loads(_release_trust_candidate(source, files))
     if parsed != expected or statement != _json_bytes(expected) or not signature:
         raise RuntimeError("Release trust statement does not match runtime payload")
     key_fd = os.memfd_create("control-freak-installer-key")
@@ -2206,6 +2223,7 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                     raise RuntimeError("Refusing unknown service file")
         except FileNotFoundError:
             pass
+        _migrate_tailscale_service(services_fd)
         _migrate_legacy_install(root)
         _launcher_boundary(root, app)
         if not app.exists() and not app.is_symlink():
@@ -2571,6 +2589,10 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
     lock_fd = _lifecycle_lock(pygame_fd)
     try:
         _recover_purge_locked(root, pygame_fd, services_fd)
+        if purge:
+            purge_service = _valid_tailscale_service(services_fd)
+            if purge_service is not None:
+                _named_service_state(TAILSCALE_SERVICE_NAME)
         uninstall_intent = _uninstall_intent(root)
         preflight_manifest = None
         if (app / ROOT_MANIFEST).is_file() and not (app / ROOT_MANIFEST).is_symlink():
@@ -2752,17 +2774,40 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
         os.close(pygame_fd)
 
 
-def _named_service_state(name: str) -> tuple[bool, bool]:
+def _named_service_state(name: str, *, require_present: bool = True) -> tuple[bool, bool]:
     listing = subprocess.run(["/usr/bin/batocera-services", "list", "user"], check=False, capture_output=True, text=True)
-    states = [line.split(";", 1)[1].strip() for line in listing.stdout.splitlines() if ";" in line and line.split(";", 1)[0] == name] if listing.returncode == 0 else []
-    enabled = len(states) == 1 and states[0] == "*"
-    running = subprocess.run(["/usr/bin/batocera-services", "status", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    return enabled, running
+    if listing.returncode:
+        raise RuntimeError("Could not inspect managed Tailscale enablement")
+    states: list[str] = []
+    for line in listing.stdout.splitlines():
+        if line == name or line.startswith(name + ";"):
+            if line.count(";") != 1:
+                raise RuntimeError("Malformed managed Tailscale service listing")
+            listed_name, marker = line.split(";", 1)
+            if listed_name != name or marker not in {"*", "-"}:
+                raise RuntimeError("Malformed managed Tailscale service listing")
+            states.append(marker)
+    if len(states) > 1 or require_present and len(states) != 1:
+        raise RuntimeError("Ambiguous managed Tailscale service listing")
+    status_result = subprocess.run(["/usr/bin/batocera-services", "status", name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if status_result.returncode not in {0, 1}:
+        raise RuntimeError("Could not inspect managed Tailscale runtime state")
+    if not states and status_result.returncode == 0:
+        raise RuntimeError("Unlisted managed Tailscale service is running")
+    return states == ["*"], status_result.returncode == 0
 
 
 def _named_service_action(name: str, action: str) -> None:
     if subprocess.run(["/usr/bin/batocera-services", action, name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         raise RuntimeError(f"Could not {action} managed Tailscale service")
+
+
+def _restore_named_service(name: str, expected: tuple[bool, bool]) -> None:
+    enabled, running = expected
+    _named_service_action(name, "enable" if enabled else "disable")
+    _named_service_action(name, "start" if running else "stop")
+    if _named_service_state(name) != expected:
+        raise RuntimeError("Managed Tailscale state restoration could not be verified")
 
 
 def _valid_tailscale_service(services_fd: int | None) -> tuple[bytes, os.stat_result] | None:
@@ -2772,9 +2817,61 @@ def _valid_tailscale_service(services_fd: int | None) -> tuple[bytes, os.stat_re
         data, info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o755 or data != TAILSCALE_SERVICE.encode():
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o755 or data not in {TAILSCALE_SERVICE.encode(), LEGACY_TAILSCALE_SERVICE.encode()}:
         raise RuntimeError("Refusing unknown managed Tailscale service")
     return data, info
+
+
+def _replace_tailscale_service(services_fd: int, data: bytes) -> None:
+    temporary = f".{TAILSCALE_SERVICE_NAME}.{secrets.token_hex(8)}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=services_fd)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+        os.replace(temporary, TAILSCALE_SERVICE_NAME, src_dir_fd=services_fd, dst_dir_fd=services_fd)
+        os.fsync(services_fd)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(temporary, dir_fd=services_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _migrate_tailscale_service(services_fd: int | None) -> None:
+    service = _valid_tailscale_service(services_fd)
+    if service is None or service[0] == TAILSCALE_SERVICE.encode():
+        return
+    assert services_fd is not None and service[0] == LEGACY_TAILSCALE_SERVICE.encode()
+    prior = _named_service_state(TAILSCALE_SERVICE_NAME)
+    try:
+        _replace_tailscale_service(services_fd, TAILSCALE_SERVICE.encode())
+        current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+        if current != TAILSCALE_SERVICE.encode() or current_info.st_mode & 0o777 != 0o755 or current_info.st_uid != os.geteuid():
+            raise RuntimeError("Managed Tailscale service migration could not be verified")
+        if _named_service_state(TAILSCALE_SERVICE_NAME) != prior:
+            raise RuntimeError("Managed Tailscale service state changed during migration")
+    except BaseException as exc:
+        try:
+            _replace_tailscale_service(services_fd, service[0])
+            _restore_named_service(TAILSCALE_SERVICE_NAME, prior)
+        except BaseException as restore_exc:
+            raise RuntimeError("Managed Tailscale service migration failed and could not be restored") from restore_exc
+        raise exc
+
+
+def _purge_journal(state_fd: int, journal: dict, phase: str) -> dict:
+    value = {**journal, "phase": phase}
+    _atomic_write_at(state_fd, PURGE_JOURNAL, _json_bytes(value), 0o600)
+    return value
+
+
+def _exists_at(directory_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
@@ -2789,12 +2886,19 @@ def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
     enabled, running = _named_service_state(TAILSCALE_SERVICE_NAME) if service is not None else (False, False)
     quarantine = f".purge-{secrets.token_hex(12)}"
     names = sorted(name for name in os.listdir(state_fd) if name not in {LOCK_FILE, UNINSTALL_INTENT, PURGE_JOURNAL} and not name.startswith(".purge-"))
-    journal = {"version": 1, "quarantine": quarantine, "names": names, "service": service is not None, "enabled": enabled, "running": running}
-    _atomic_write_at(state_fd, PURGE_JOURNAL, _json_bytes(journal), 0o600)
+    journal = {"version": 2, "quarantine": quarantine, "names": names, "service": service is not None, "enabled": enabled, "running": running}
     os.mkdir(quarantine, 0o700, dir_fd=state_fd)
-    quarantine_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+    os.fsync(state_fd)
+    try:
+        quarantine_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+    except BaseException:
+        os.rmdir(quarantine, dir_fd=state_fd)
+        os.fsync(state_fd)
+        raise
     service_removed = False
     try:
+        journal = _purge_journal(state_fd, journal, "prepared")
+        journal = _purge_journal(state_fd, journal, "moving")
         for name in names:
             try:
                 os.rename(name, name, src_dir_fd=state_fd, dst_dir_fd=quarantine_fd)
@@ -2802,12 +2906,14 @@ def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
                 pass
         os.fsync(quarantine_fd)
         os.fsync(state_fd)
+        journal = _purge_journal(state_fd, journal, "service")
         if service is not None:
             _named_service_action(TAILSCALE_SERVICE_NAME, "disable")
-            if _named_service_state(TAILSCALE_SERVICE_NAME)[0]:
+            after_disable = _named_service_state(TAILSCALE_SERVICE_NAME)
+            if after_disable != (False, running):
                 raise RuntimeError("Could not disable managed Tailscale service")
             _named_service_action(TAILSCALE_SERVICE_NAME, "stop")
-            if _named_service_state(TAILSCALE_SERVICE_NAME)[1]:
+            if _named_service_state(TAILSCALE_SERVICE_NAME) != (False, False):
                 raise RuntimeError("Could not stop managed Tailscale service")
             assert services_fd is not None
             current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
@@ -2816,9 +2922,11 @@ def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
             os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
             os.fsync(services_fd)
             service_removed = True
+        journal = _purge_journal(state_fd, journal, "completed")
         os.close(quarantine_fd)
         quarantine_fd = -1
         shutil.rmtree(Path(quarantine), dir_fd=state_fd)
+        os.fsync(state_fd)
         os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
         os.fsync(state_fd)
     except BaseException as exc:
@@ -2827,8 +2935,7 @@ def _purge_locked(root: Path, state_fd: int, services_fd: int | None) -> None:
             if service_removed:
                 _atomic_create_at(services_fd, TAILSCALE_SERVICE_NAME, service[0], 0o755)
             try:
-                _named_service_action(TAILSCALE_SERVICE_NAME, "enable" if enabled else "disable")
-                _named_service_action(TAILSCALE_SERVICE_NAME, "start" if running else "stop")
+                _restore_named_service(TAILSCALE_SERVICE_NAME, (enabled, running))
             except RuntimeError as restore_exc:
                 raise RuntimeError("Purge failed and managed Tailscale state could not be restored") from restore_exc
         if quarantine_fd >= 0:
@@ -2854,13 +2961,29 @@ def _recover_purge_locked(root: Path, state_fd: int, services_fd: int | None) ->
             raise RuntimeError("Invalid purge journal")
         journal = json.loads(data)
     except FileNotFoundError:
+        orphans = [name for name in os.listdir(state_fd) if PURGE_QUARANTINE.fullmatch(name)]
+        for orphan in orphans:
+            orphan_fd = os.open(orphan, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+            try:
+                info = os.fstat(orphan_fd)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700 or os.listdir(orphan_fd):
+                    raise RuntimeError("Ambiguous purge quarantine without journal")
+            finally:
+                os.close(orphan_fd)
+            os.rmdir(orphan, dir_fd=state_fd)
+        if orphans:
+            os.fsync(state_fd)
         return
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError("Invalid purge journal") from exc
+    legacy = isinstance(journal, dict) and journal.get("version") == 1 and set(journal) == {"version", "quarantine", "names", "service", "enabled", "running"}
+    if legacy:
+        journal = {**journal, "version": 2, "phase": "moving"}
     if (
         not isinstance(journal, dict)
-        or set(journal) != {"version", "quarantine", "names", "service", "enabled", "running"}
-        or journal.get("version") != 1
+        or set(journal) != {"version", "phase", "quarantine", "names", "service", "enabled", "running"}
+        or journal.get("version") != 2
+        or journal.get("phase") not in {"prepared", "moving", "service", "completed"}
         or not isinstance(journal.get("quarantine"), str)
         or not PURGE_QUARANTINE.fullmatch(journal["quarantine"])
         or not isinstance(journal.get("names"), list)
@@ -2871,28 +2994,53 @@ def _recover_purge_locked(root: Path, state_fd: int, services_fd: int | None) ->
     quarantine = journal["quarantine"]
     try:
         quarantine_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_fd)
+    except FileNotFoundError:
+        present = [_exists_at(state_fd, name) for name in journal["names"]]
+        service_present = _valid_tailscale_service(services_fd) is not None
+        pre_move = all(present) and service_present == journal["service"]
+        completed = not any(present) and (not journal["service"] or not service_present)
+        if (journal["phase"] == "prepared" and pre_move) or (journal["phase"] == "completed" and completed) or (legacy and (pre_move or completed)):
+            os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
+            os.fsync(state_fd)
+            return
+        raise RuntimeError("Invalid purge quarantine")
     except OSError as exc:
         raise RuntimeError("Invalid purge quarantine") from exc
+    if journal["phase"] == "completed":
+        os.close(quarantine_fd)
+        shutil.rmtree(Path(quarantine), dir_fd=state_fd)
+        os.fsync(state_fd)
+        os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
+        os.fsync(state_fd)
+        return
     try:
+        journal = _purge_journal(state_fd, journal, "moving")
         for name in journal["names"]:
             try:
                 os.rename(name, name, src_dir_fd=state_fd, dst_dir_fd=quarantine_fd)
             except FileNotFoundError:
                 pass
+        journal = _purge_journal(state_fd, journal, "service")
         if journal["service"]:
             service = _valid_tailscale_service(services_fd)
             if service is not None:
                 _named_service_action(TAILSCALE_SERVICE_NAME, "disable")
+                if _named_service_state(TAILSCALE_SERVICE_NAME)[0]:
+                    raise RuntimeError("Could not disable managed Tailscale service")
                 _named_service_action(TAILSCALE_SERVICE_NAME, "stop")
+                if _named_service_state(TAILSCALE_SERVICE_NAME) != (False, False):
+                    raise RuntimeError("Could not stop managed Tailscale service")
                 assert services_fd is not None
                 current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
                 if not _same_file(service[1], current_info) or current != service[0]:
                     raise RuntimeError("Managed Tailscale service changed during purge recovery")
                 os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
                 os.fsync(services_fd)
+        journal = _purge_journal(state_fd, journal, "completed")
     finally:
         os.close(quarantine_fd)
     shutil.rmtree(Path(quarantine), dir_fd=state_fd)
+    os.fsync(state_fd)
     os.unlink(PURGE_JOURNAL, dir_fd=state_fd)
     os.fsync(state_fd)
 
