@@ -10,7 +10,6 @@ import shutil
 import stat
 import subprocess
 import tarfile
-import tempfile
 from urllib.request import urlopen
 
 from .stateio import locked, read_json, write_json
@@ -23,6 +22,10 @@ MANAGED_DAEMON = MANAGED_ROOT / "tailscaled"
 MANAGED_MANIFEST = MANAGED_ROOT / "install.json"
 UPGRADE_JOURNAL = "tailscale-upgrade.json"
 UPGRADE_NAME = re.compile(r"\.tailscale-(?:backup|install|failed)-[0-9a-z_-]+")
+UPGRADE_BACKUP = re.compile(r"\.tailscale-backup-[0-9a-z_-]+")
+UPGRADE_INSTALL = re.compile(r"\.tailscale-install-[0-9a-z_-]+")
+UPGRADE_FAILED = re.compile(r"\.tailscale-failed-[0-9a-z_-]+")
+UPGRADE_DISCARD = re.compile(r"\.tailscale-(?:install|failed)-[0-9a-z_-]+")
 SERVICE = Path("/userdata/system/services/control_freak_tailscale")
 PACKAGE_ROOT = "https://pkgs.tailscale.com/stable/"
 PINNED_VERSION = "1.104.7"
@@ -38,6 +41,10 @@ MAX_STATE_ENTRIES = 256
 MAX_STATE_FILE = 16 * 1024 * 1024
 MAX_STATE_TOTAL = 64 * 1024 * 1024
 STATE_COPY_OVERHEAD = 8 * 1024 * 1024
+MAX_RECOVERY_ARTIFACTS = 8
+MAX_RECOVERY_ENTRIES = 2048
+MAX_RECOVERY_DEPTH = 10
+MAX_RECOVERY_BYTES = 4 * (MAX_ARCHIVE + MAX_STATE_TOTAL + STATE_COPY_OVERHEAD)
 NAME = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,61}[a-zA-Z0-9])?")
 TAG = re.compile(r"tag:[a-zA-Z0-9][a-zA-Z0-9-]{0,62}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -388,6 +395,63 @@ def _remove_upgrade_path(parent_fd: int, name: str) -> None:
     shutil.rmtree(Path(name), dir_fd=parent_fd)
 
 
+def _recovery_artifact_usage(directory_fd: int, *, depth: int = 0, count: list[int] | None = None) -> int:
+    if depth > MAX_RECOVERY_DEPTH:
+        raise RuntimeError("Managed Tailscale recovery artifact is too deep")
+    entries = [0] if count is None else count
+    total = 0
+    for name in os.listdir(directory_fd):
+        entries[0] += 1
+        if entries[0] > MAX_RECOVERY_ENTRIES:
+            raise RuntimeError("Too many managed Tailscale recovery entries")
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if info.st_uid != os.geteuid():
+            raise RuntimeError("Unsafe managed Tailscale recovery artifact")
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+        elif stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                total += _recovery_artifact_usage(child, depth=depth + 1, count=entries)
+            finally:
+                os.close(child)
+        else:
+            raise RuntimeError("Unsafe managed Tailscale recovery artifact")
+        if total > MAX_RECOVERY_BYTES:
+            raise RuntimeError("Managed Tailscale recovery artifacts are too large")
+    return total
+
+
+def _cleanup_upgrade_orphans(parent_fd: int, keep: set[str]) -> None:
+    artifacts = sorted(name for name in os.listdir(parent_fd) if UPGRADE_NAME.fullmatch(name))
+    if len(artifacts) > MAX_RECOVERY_ARTIFACTS:
+        raise RuntimeError("Too many managed Tailscale recovery artifacts")
+    total = 0
+    for name in artifacts:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise RuntimeError("Unsafe managed Tailscale recovery artifact")
+            total += _recovery_artifact_usage(descriptor)
+        finally:
+            os.close(descriptor)
+        if total > MAX_RECOVERY_BYTES:
+            raise RuntimeError("Managed Tailscale recovery artifacts are too large")
+    removed = False
+    for name in artifacts:
+        if name in keep:
+            continue
+        if UPGRADE_BACKUP.fullmatch(name):
+            raise RuntimeError("Unjournaled managed Tailscale backup requires manual recovery")
+        if not UPGRADE_DISCARD.fullmatch(name):
+            raise RuntimeError("Invalid managed Tailscale recovery artifact")
+        _remove_upgrade_path(parent_fd, name)
+        removed = True
+    if removed:
+        os.fsync(parent_fd)
+
+
 def _write_upgrade_journal(parent_fd: int, journal: dict, phase: str) -> dict:
     value = {**journal, "phase": phase}
     write_json(parent_fd, UPGRADE_JOURNAL, value)
@@ -398,6 +462,7 @@ def _recover_managed_upgrade(parent_fd: int, *, run=subprocess.run) -> None:
     try:
         journal_fd = os.open(UPGRADE_JOURNAL, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except FileNotFoundError:
+        _cleanup_upgrade_orphans(parent_fd, set())
         return
     try:
         info = os.fstat(journal_fd)
@@ -409,22 +474,31 @@ def _recover_managed_upgrade(parent_fd: int, *, run=subprocess.run) -> None:
         journal = read_json(parent_fd, UPGRADE_JOURNAL)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError("Invalid managed Tailscale upgrade journal") from exc
+    legacy = isinstance(journal, dict) and journal.get("version") == 1 and set(journal) == {"version", "phase", "backup", "staging", "service", "enabled", "running"}
+    if legacy:
+        journal = {**journal, "version": 2, "failed": f".tailscale-failed-{os.urandom(8).hex()}"}
+        journal = _write_upgrade_journal(parent_fd, journal, journal["phase"])
     if (
         not isinstance(journal, dict)
-        or set(journal) != {"version", "phase", "backup", "staging", "service", "enabled", "running"}
-        or journal.get("version") != 1
-        or journal.get("phase") not in {"prepared", "service-stopped", "payload-ready", "old-renamed", "new-renamed", "verified", "restoring", "completed"}
+        or set(journal) != {"version", "phase", "backup", "staging", "failed", "service", "enabled", "running"}
+        or journal.get("version") != 2
+        or journal.get("phase") not in {"prepared", "service-stopped", "payload-ready", "old-renamed", "new-renamed", "verified", "restoring", "quarantining", "quarantined", "restored", "completed"}
         or not isinstance(journal.get("backup"), str)
-        or journal["backup"] and not UPGRADE_NAME.fullmatch(journal["backup"])
+        or journal["backup"] and not UPGRADE_BACKUP.fullmatch(journal["backup"])
         or not isinstance(journal.get("staging"), str)
-        or not UPGRADE_NAME.fullmatch(journal["staging"])
+        or not UPGRADE_INSTALL.fullmatch(journal["staging"])
+        or not isinstance(journal.get("failed"), str)
+        or not UPGRADE_FAILED.fullmatch(journal["failed"])
+        or len({journal["staging"], journal["failed"], journal["backup"]} - {""}) != 2 + bool(journal["backup"])
         or any(type(journal.get(key)) is not bool for key in ("service", "enabled", "running"))
         or not journal["service"] and (journal["enabled"] or journal["running"])
     ):
         raise RuntimeError("Invalid managed Tailscale upgrade journal")
+    _cleanup_upgrade_orphans(parent_fd, {name for name in (journal["backup"], journal["staging"], journal["failed"]) if name})
     phase = journal["phase"]
     root_exists = _exists_path_at(parent_fd, MANAGED_ROOT.name)
     backup_exists = bool(journal["backup"] and _exists_path_at(parent_fd, journal["backup"]))
+    failed_exists = _exists_path_at(parent_fd, journal["failed"])
     if phase == "completed":
         if not root_exists:
             raise RuntimeError("Completed managed Tailscale upgrade is missing its payload")
@@ -433,30 +507,52 @@ def _recover_managed_upgrade(parent_fd: int, *, run=subprocess.run) -> None:
             _remove_upgrade_path(parent_fd, journal["backup"])
             os.fsync(parent_fd)
         _remove_upgrade_path(parent_fd, journal["staging"])
+        _remove_upgrade_path(parent_fd, journal["failed"])
+        os.fsync(parent_fd)
         _restore_service_state((True, True), run=run)
     else:
-        if phase != "restoring":
+        if phase not in {"restoring", "quarantining", "quarantined", "restored"}:
             journal = _write_upgrade_journal(parent_fd, journal, "restoring")
+            phase = "restoring"
         if backup_exists:
             if root_exists:
-                failed = f".tailscale-failed-{os.urandom(8).hex()}"
-                os.rename(MANAGED_ROOT.name, failed, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                if failed_exists:
+                    raise RuntimeError("Managed Tailscale rollback quarantine conflicts with active payload")
+                journal = _write_upgrade_journal(parent_fd, journal, "quarantining")
+                os.rename(MANAGED_ROOT.name, journal["failed"], src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 os.fsync(parent_fd)
-                _remove_upgrade_path(parent_fd, failed)
+                failed_exists = True
+                root_exists = False
+                journal = _write_upgrade_journal(parent_fd, journal, "quarantined")
+            elif failed_exists and phase == "quarantining":
+                journal = _write_upgrade_journal(parent_fd, journal, "quarantined")
             os.rename(journal["backup"], MANAGED_ROOT.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             os.fsync(parent_fd)
+            root_exists = True
+            backup_exists = False
+            journal = _write_upgrade_journal(parent_fd, journal, "restored")
         elif journal["backup"]:
-            if not root_exists or phase in {"old-renamed", "new-renamed", "verified"}:
+            if root_exists and failed_exists and phase == "quarantined":
+                journal = _write_upgrade_journal(parent_fd, journal, "restored")
+            elif not root_exists or phase in {"old-renamed", "new-renamed", "verified", "quarantining", "quarantined"}:
                 raise RuntimeError("Managed Tailscale upgrade lost its rollback payload")
         elif root_exists:
-            if phase in {"new-renamed", "verified", "restoring"}:
-                failed = f".tailscale-failed-{os.urandom(8).hex()}"
-                os.rename(MANAGED_ROOT.name, failed, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            if phase in {"new-renamed", "verified", "restoring", "quarantining", "quarantined"}:
+                if failed_exists:
+                    raise RuntimeError("Managed Tailscale rollback quarantine conflicts with active payload")
+                journal = _write_upgrade_journal(parent_fd, journal, "quarantining")
+                os.rename(MANAGED_ROOT.name, journal["failed"], src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 os.fsync(parent_fd)
-                _remove_upgrade_path(parent_fd, failed)
+                failed_exists = True
+                journal = _write_upgrade_journal(parent_fd, journal, "quarantined")
             else:
                 raise RuntimeError("Unexpected managed Tailscale payload during preparation")
+        elif failed_exists and phase == "quarantining":
+            journal = _write_upgrade_journal(parent_fd, journal, "quarantined")
         _remove_upgrade_path(parent_fd, journal["staging"])
+        if failed_exists:
+            _remove_upgrade_path(parent_fd, journal["failed"])
+        os.fsync(parent_fd)
         if journal["service"]:
             _restore_service_state((journal["enabled"], journal["running"]), run=run)
         elif _read_service() is not None:
@@ -517,6 +613,12 @@ def _known_legacy_layout() -> bool:
 
 def _state_identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _validated_state_root(info: os.stat_result) -> tuple[int, ...]:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise RuntimeError("Unsafe managed Tailscale state root")
+    return _state_identity(info)
 
 
 def _state_digest(directory_fd: int, name: str, identity: tuple[int, ...]) -> str:
@@ -650,22 +752,22 @@ def _copy_managed_state(destination: Path) -> None:
     except FileNotFoundError:
         destination.mkdir(mode=0o700)
         return
-    if not stat.S_ISDIR(source_info.st_mode):
-        raise RuntimeError("Unsafe managed Tailscale state")
+    source_identity = _validated_state_root(source_info)
     source_fd = _open_trusted_directory(source)
     try:
-        source_identity = _state_identity(source_info)
-        if _state_identity(os.fstat(source_fd)) != source_identity:
+        if _validated_state_root(os.fstat(source_fd)) != source_identity:
             raise RuntimeError("Managed Tailscale state changed during copy")
         records, total = _scan_managed_state(source_fd)
         required = total + max(STATE_COPY_OVERHEAD, total // 4)
         if _available_capacity(destination.parent) < required:
             raise RuntimeError("Insufficient capacity for managed Tailscale state upgrade")
+        if _validated_state_root(os.fstat(source_fd)) != source_identity or _validated_state_root(source.stat(follow_symlinks=False)) != source_identity:
+            raise RuntimeError("Managed Tailscale state changed during copy")
         destination.mkdir(mode=0o700)
         destination_fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             _copy_state_tree(source_fd, destination_fd, records)
-            if _state_identity(os.fstat(source_fd)) != source_identity or _state_identity(source.stat(follow_symlinks=False)) != source_identity:
+            if _validated_state_root(os.fstat(source_fd)) != source_identity or _validated_state_root(source.stat(follow_symlinks=False)) != source_identity:
                 raise RuntimeError("Managed Tailscale state changed during copy")
             os.fchmod(destination_fd, 0o700)
             os.fsync(destination_fd)
@@ -756,19 +858,22 @@ def _install_serialized(*, run=subprocess.run, parent_fd: int) -> dict[str, str 
         raise RuntimeError("Tailscale archive checksum did not match")
     parent_fd = os.dup(parent_fd)
     backup = MANAGED_ROOT.with_name(f".tailscale-backup-{os.urandom(8).hex()}")
-    staging = Path(tempfile.mkdtemp(prefix=".tailscale-install-", dir=MANAGED_ROOT.parent))
+    staging = MANAGED_ROOT.with_name(f".tailscale-install-{os.urandom(8).hex()}")
+    failed = MANAGED_ROOT.with_name(f".tailscale-failed-{os.urandom(8).hex()}")
     prior_service: tuple[bool, bool] | None = None
     journal: dict | None = None
     try:
         if _read_service() is not None:
             prior_service = _service_state(run=run, require_present=True)
         journal = {
-            "version": 1, "backup": backup.name if existing else "", "staging": staging.name,
+            "version": 2, "backup": backup.name if existing else "", "staging": staging.name, "failed": failed.name,
             "service": prior_service is not None,
             "enabled": prior_service[0] if prior_service is not None else False,
             "running": prior_service[1] if prior_service is not None else False,
         }
         journal = _write_upgrade_journal(parent_fd, journal, "prepared")
+        os.mkdir(staging.name, 0o700, dir_fd=parent_fd)
+        os.fsync(parent_fd)
         if prior_service is not None and prior_service[1]:
             _service_action("stop", run=run)
             if _service_state(run=run, require_present=True) != (prior_service[0], False):

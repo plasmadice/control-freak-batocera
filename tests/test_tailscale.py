@@ -265,6 +265,7 @@ def test_upgrade_journal_is_durable_before_daemon_stop_and_tracks_all_phases(mon
     runner = ServiceRunner(service, enabled=True, running=True)
     write_journal = tailscale._write_upgrade_journal
     service_action = tailscale._service_action
+    mkdir = os.mkdir
     events = []
 
     def record_journal(parent_fd, journal, phase):
@@ -279,13 +280,22 @@ def test_upgrade_journal_is_durable_before_daemon_stop_and_tracks_all_phases(mon
         events.append(("action", action))
         return service_action(action, run=run)
 
+    def record_mkdir(path, mode=0o777, *, dir_fd=None):
+        if isinstance(path, str) and path.startswith(".tailscale-install-"):
+            value = json.loads((root.parent / tailscale.UPGRADE_JOURNAL).read_text())
+            assert value["phase"] == "prepared" and value["staging"] == path
+            events.append(("mkdir", path))
+        return mkdir(path, mode, dir_fd=dir_fd)
+
     monkeypatch.setattr(tailscale, "_write_upgrade_journal", record_journal)
     monkeypatch.setattr(tailscale, "_service_action", record_action)
+    monkeypatch.setattr(tailscale.os, "mkdir", record_mkdir)
     tailscale.install(run=runner)
 
     phases = [value for kind, value in events if kind == "phase"]
     assert phases == ["prepared", "service-stopped", "payload-ready", "old-renamed", "new-renamed", "verified", "completed"]
     assert events.index(("phase", "prepared")) < events.index(("action", "stop"))
+    assert events.index(("phase", "prepared")) < next(index for index, event in enumerate(events) if event[0] == "mkdir")
     assert not (root.parent / tailscale.UPGRADE_JOURNAL).exists()
 
 
@@ -375,7 +385,7 @@ def test_interrupted_managed_upgrade_journal_restores_backup(monkeypatch, tmp_pa
     monkeypatch.setattr(tailscale, "MANAGED_DAEMON", original_root / "tailscaled")
     monkeypatch.setattr(tailscale, "MANAGED_MANIFEST", original_root / "install.json")
     staging = root.with_name(".tailscale-install-deadbeef")
-    staging.mkdir()
+    staging.mkdir(mode=0o700)
     service.write_text(tailscale.SERVICE_TEXT)
     service.chmod(0o755)
     runner = ServiceRunner(service, enabled=False, running=False)
@@ -477,6 +487,108 @@ def test_completed_upgrade_recovery_is_idempotent_after_journal_unlink_failure(m
     assert (runner.enabled, runner.running) == (True, True)
 
 
+@pytest.mark.parametrize("boundary", ["journal-before-quarantine", "quarantine-rename", "before-restore-rename", "restore-rename", "staging-cleanup", "before-failed-cleanup", "failed-cleanup"])
+def test_two_crash_upgrade_recovery_leaves_no_orphan(monkeypatch, tmp_path: Path, boundary: str) -> None:
+    root, service = managed_paths(monkeypatch, tmp_path)
+    root.mkdir(mode=0o755)
+    (root / "identity").write_text("new")
+    backup = root.with_name(".tailscale-backup-deadbeef")
+    backup.mkdir(mode=0o755)
+    (backup / "identity").write_text("old")
+    (backup / "state").mkdir(mode=0o700)
+    (backup / "state/session").write_text("old-state")
+    staging = root.with_name(".tailscale-install-deadbeef")
+    staging.mkdir(mode=0o700)
+    failed = root.with_name(".tailscale-failed-deadbeef")
+    service.write_text(tailscale.SERVICE_TEXT)
+    service.chmod(0o755)
+    runner = ServiceRunner(service, enabled=True, running=False)
+    journal_path = root.parent / tailscale.UPGRADE_JOURNAL
+    journal_path.write_text(json.dumps({
+        "version": 2, "phase": "new-renamed", "backup": backup.name,
+        "staging": staging.name, "failed": failed.name,
+        "service": True, "enabled": False, "running": True,
+    }) + "\n")
+    journal_path.chmod(0o600)
+    write_journal = tailscale._write_upgrade_journal
+    rename = os.rename
+    remove = tailscale._remove_upgrade_path
+
+    def interrupt_journal(parent_fd, journal, phase):
+        if boundary == "journal-before-quarantine" and phase == "quarantining":
+            write_journal(parent_fd, journal, phase)
+            raise KeyboardInterrupt
+        return write_journal(parent_fd, journal, phase)
+
+    def interrupt_rename(source, destination, *args, **kwargs):
+        if boundary == "quarantine-rename" and source == root.name:
+            rename(source, destination, *args, **kwargs)
+            raise KeyboardInterrupt
+        if boundary == "before-restore-rename" and source == backup.name:
+            raise KeyboardInterrupt
+        if boundary == "restore-rename" and source == backup.name:
+            rename(source, destination, *args, **kwargs)
+            raise KeyboardInterrupt
+        return rename(source, destination, *args, **kwargs)
+
+    def interrupt_remove(parent_fd, name):
+        if boundary == "before-failed-cleanup" and name == failed.name:
+            raise KeyboardInterrupt
+        remove(parent_fd, name)
+        if boundary == "staging-cleanup" and name == staging.name:
+            raise KeyboardInterrupt
+        if boundary == "failed-cleanup" and name == failed.name:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(tailscale, "_write_upgrade_journal", interrupt_journal)
+    monkeypatch.setattr(tailscale.os, "rename", interrupt_rename)
+    monkeypatch.setattr(tailscale, "_remove_upgrade_path", interrupt_remove)
+    parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            tailscale._recover_managed_upgrade(parent_fd, run=runner)
+        monkeypatch.setattr(tailscale, "_write_upgrade_journal", write_journal)
+        monkeypatch.setattr(tailscale.os, "rename", rename)
+        monkeypatch.setattr(tailscale, "_remove_upgrade_path", remove)
+        tailscale._recover_managed_upgrade(parent_fd, run=runner)
+        tailscale._recover_managed_upgrade(parent_fd, run=runner)
+    finally:
+        os.close(parent_fd)
+
+    assert (root / "identity").read_text() == "old"
+    assert (root / "state/session").read_text() == "old-state"
+    assert (runner.enabled, runner.running) == (False, True)
+    assert not journal_path.exists()
+    assert not any(tailscale.UPGRADE_NAME.fullmatch(path.name) for path in root.parent.iterdir())
+
+
+def test_prejournal_orphans_are_cleaned_with_count_and_size_bounds(monkeypatch, tmp_path: Path) -> None:
+    root, _service = managed_paths(monkeypatch, tmp_path)
+    staging = root.with_name(".tailscale-install-deadbeef")
+    staging.mkdir(mode=0o700)
+    (staging / "partial").write_bytes(b"partial")
+    failed = root.with_name(".tailscale-failed-deadbeef")
+    failed.mkdir(mode=0o700)
+    parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tailscale._recover_managed_upgrade(parent_fd)
+        assert not staging.exists() and not failed.exists()
+
+        staging.mkdir(mode=0o700)
+        failed.mkdir(mode=0o700)
+        monkeypatch.setattr(tailscale, "MAX_RECOVERY_ARTIFACTS", 1)
+        with pytest.raises(RuntimeError, match="Too many"):
+            tailscale._recover_managed_upgrade(parent_fd)
+        monkeypatch.setattr(tailscale, "MAX_RECOVERY_ARTIFACTS", 8)
+        failed.rmdir()
+        (staging / "partial").write_bytes(b"x")
+        monkeypatch.setattr(tailscale, "MAX_RECOVERY_BYTES", 0)
+        with pytest.raises(RuntimeError, match="too large"):
+            tailscale._recover_managed_upgrade(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def state_copy_paths(monkeypatch, tmp_path: Path) -> tuple[Path, Path]:
     tmp_path.chmod(0o700)
     root, _service = managed_paths(monkeypatch, tmp_path)
@@ -500,6 +612,41 @@ def test_managed_state_copy_is_bounded_fd_relative_and_preserves_modes(monkeypat
     assert (destination / "nested/value").read_bytes() == b"session"
     assert destination.stat().st_mode & 0o777 == 0o700
     assert (destination / "nested/value").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("mode", [0o720, 0o702, 0o1777])
+def test_managed_state_copy_rejects_writable_or_sticky_state_root(monkeypatch, tmp_path: Path, mode: int) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    state.chmod(mode)
+
+    with pytest.raises((RuntimeError, PermissionError), match="state root|parent"):
+        tailscale._copy_managed_state(destination)
+
+
+def test_managed_state_copy_rejects_state_root_owner_mismatch(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    info = state.lstat()
+    mismatched = SimpleNamespace(
+        st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode,
+        st_uid=info.st_uid + 1, st_gid=info.st_gid, st_nlink=info.st_nlink,
+        st_size=info.st_size, st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns,
+    )
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda path: mismatched if path == state else lstat(path))
+
+    with pytest.raises(RuntimeError, match="state root"):
+        tailscale._copy_managed_state(destination)
+
+
+def test_managed_state_copy_accepts_privileged_0700_state_root(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    state.chmod(0o700)
+    (state / "value").write_bytes(b"valid")
+    (state / "value").chmod(0o600)
+
+    tailscale._copy_managed_state(destination)
+
+    assert (destination / "value").read_bytes() == b"valid"
 
 
 @pytest.mark.parametrize("limit", ["depth", "entries", "file", "total", "capacity"])

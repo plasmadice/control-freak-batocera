@@ -5,9 +5,12 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import zipfile
 
 ARTIFACT = "control-freak-release.zip"
@@ -78,8 +81,8 @@ def _tree_blob(source: Path, tree: str, relative: str) -> bytes:
     return result.stdout
 
 
-def _tailscale_provenance(source: Path) -> dict:
-    module = ast.parse((source / "src/control_freak/tailscale.py").read_text())
+def _tailscale_provenance(data: bytes) -> dict:
+    module = ast.parse(data.decode("utf-8"))
     constants: dict[str, object] = {}
     for node in module.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in {"PINNED_VERSION", "PINNED_SHA256"}:
@@ -96,47 +99,76 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
     source = source.resolve()
     paths = _sources(source)
     source_tree = _source_tree(source)
-    output.mkdir(parents=True, exist_ok=True)
-    artifact = output / ARTIFACT
-    files = []
-    with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path in paths:
-            relative = path.relative_to(source).as_posix()
-            name = f"control-freak-release/{relative}"
-            data = path.read_bytes()
-            if data != _tree_blob(source, source_tree, relative):
-                raise RuntimeError("release input does not match the resolved Git tree")
-            mode = 0o755 if relative == "deploy/control_freak" else 0o444 if relative in {"deploy/release-trust.json", "deploy/release-trust.sig"} else 0o644
-            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (0o100000 | mode) << 16
-            info.create_system = 3
-            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-            files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
+    snapshot: dict[str, bytes] = {}
+    for path in paths:
+        relative = path.relative_to(source).as_posix()
+        snapshot[relative] = _tree_blob(source, source_tree, relative)
     if _source_tree(source) != source_tree:
-        raise RuntimeError("release source changed while building")
-    artifact_data = artifact.read_bytes()
-    trust = (source / "deploy/release-trust.json").read_bytes()
-    inputs_sha256 = hashlib.sha256(_canonical({"files": files})).hexdigest()
-    value = {
-        "version": 2,
-        "release_id": release_id,
-        "channel": channel,
-        "sequence": sequence,
-        "artifact": {"filename": ARTIFACT, "size": len(artifact_data), "sha256": hashlib.sha256(artifact_data).hexdigest()},
-        "compatibility": {"python": ">=3.12,<3.15", "batocera": batocera},
-        "notes": notes,
-        "runtime": {
-            "trust_sha256": hashlib.sha256(trust).hexdigest(),
-            "source_tree": source_tree,
-            "inputs_sha256": inputs_sha256,
-            "tailscale": _tailscale_provenance(source),
-        },
-        "files": files,
-    }
-    metadata = output / METADATA
-    metadata.write_bytes(_canonical(value))
-    return artifact, metadata
+        raise RuntimeError("release source changed while snapshotting")
+    tailscale = _tailscale_provenance(snapshot["src/control_freak/tailscale.py"])
+    trust = snapshot["deploy/release-trust.json"]
+    output = output.absolute()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.is_symlink() or output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise RuntimeError("release output must be absent or empty")
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
+    artifact = staging / ARTIFACT
+    files = []
+    try:
+        with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            for relative, data in snapshot.items():
+                name = f"control-freak-release/{relative}"
+                mode = 0o755 if relative == "deploy/control_freak" else 0o444 if relative in {"deploy/release-trust.json", "deploy/release-trust.sig"} else 0o644
+                info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (0o100000 | mode) << 16
+                info.create_system = 3
+                archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
+        artifact_data = artifact.read_bytes()
+        inputs_sha256 = hashlib.sha256(_canonical({"files": files})).hexdigest()
+        value = {
+            "version": 2,
+            "release_id": release_id,
+            "channel": channel,
+            "sequence": sequence,
+            "artifact": {"filename": ARTIFACT, "size": len(artifact_data), "sha256": hashlib.sha256(artifact_data).hexdigest()},
+            "compatibility": {"python": ">=3.12,<3.15", "batocera": batocera},
+            "notes": notes,
+            "runtime": {
+                "trust_sha256": hashlib.sha256(trust).hexdigest(),
+                "source_tree": source_tree,
+                "inputs_sha256": inputs_sha256,
+                "tailscale": tailscale,
+            },
+            "files": files,
+        }
+        metadata = staging / METADATA
+        metadata.write_bytes(_canonical(value))
+        for path in (artifact, metadata):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(staging_fd)
+        finally:
+            os.close(staging_fd)
+        if output.exists():
+            output.rmdir()
+        os.rename(staging, output)
+        parent_fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        return output / ARTIFACT, output / METADATA
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
 
 
 def main() -> None:

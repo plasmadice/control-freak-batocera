@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 import subprocess
 import tomllib
@@ -82,6 +83,10 @@ def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(
     with zipfile.ZipFile(first[0]) as archive:
         assert set(archive.namelist()) == {item["path"] for item in value["files"]}
         assert "control-freak-release/deploy/control-freak.pygame" in archive.namelist()
+        trust = archive.read("control-freak-release/deploy/release-trust.json")
+        tailscale_source = archive.read("control-freak-release/src/control_freak/tailscale.py")
+    assert value["runtime"]["trust_sha256"] == hashlib.sha256(trust).hexdigest()
+    assert value["runtime"]["tailscale"] == release_builder._tailscale_provenance(tailscale_source)
 
 
 def test_release_builder_rejects_unexpected_package_file(tmp_path: Path) -> None:
@@ -140,12 +145,57 @@ def test_release_builder_rejects_index_tree_and_submodule_anomalies(tmp_path: Pa
         build_release(submodule, tmp_path / "submodule-output", "1.2.3", "stable", ["43"], 1, "Notes")
 
 
-def test_release_builder_rejects_bytes_inconsistent_with_resolved_tree(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("relative", ["deploy/release-trust.json", "src/control_freak/tailscale.py"])
+@pytest.mark.parametrize("checkpoint", [1, 2])
+def test_release_builder_source_races_fail_or_use_immutable_tree_snapshot(tmp_path: Path, monkeypatch, relative: str, checkpoint: int) -> None:
     source = release_source(tmp_path)
-    monkeypatch.setattr(release_builder, "_tree_blob", lambda *_args: b"not the committed content")
+    committed = subprocess.run(["git", "-C", str(source), "show", f"HEAD:{relative}"], check=True, capture_output=True).stdout
+    source_tree = release_builder._source_tree
+    calls = 0
 
-    with pytest.raises(RuntimeError, match="does not match the resolved Git tree"):
-        build_release(source, tmp_path / "output", "1.2.3", "stable", ["43"], 1, "Notes")
+    def race(path):
+        nonlocal calls
+        tree = source_tree(path)
+        calls += 1
+        if calls == checkpoint:
+            target = source / relative
+            if relative.endswith("tailscale.py"):
+                target.write_text('PINNED_VERSION = "9.9.9"\nPINNED_SHA256 = {"amd64": "d" * 64, "arm64": "e" * 64, "arm": "f" * 64}\n')
+            else:
+                target.write_text('{"mutated": true}\n')
+        return tree
+
+    monkeypatch.setattr(release_builder, "_source_tree", race)
+    output = tmp_path / "output"
+    if checkpoint == 1:
+        with pytest.raises(RuntimeError, match="clean final Git tree"):
+            build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+        assert not output.exists()
+        return
+
+    artifact, metadata = build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+    value = json.loads(metadata.read_text())
+    with zipfile.ZipFile(artifact) as archive:
+        archived = archive.read(f"control-freak-release/{relative}")
+        archived_trust = archive.read("control-freak-release/deploy/release-trust.json")
+        archived_tailscale = archive.read("control-freak-release/src/control_freak/tailscale.py")
+    assert archived == committed
+    assert value["runtime"]["trust_sha256"] == hashlib.sha256(archived_trust).hexdigest()
+    assert value["runtime"]["tailscale"] == release_builder._tailscale_provenance(archived_tailscale)
+
+
+def test_release_builder_refuses_nonempty_output_without_mixing_snapshots(tmp_path: Path) -> None:
+    source = release_source(tmp_path)
+    output = tmp_path / "output"
+    output.mkdir()
+    prior = output / "control-freak-release.json"
+    prior.write_text("prior")
+
+    with pytest.raises(RuntimeError, match="absent or empty"):
+        build_release(source, output, "1.2.3", "stable", ["43"], 1, "Notes")
+
+    assert prior.read_text() == "prior"
+    assert set(output.iterdir()) == {prior}
 
 
 @pytest.mark.parametrize("batocera", [[], ["42"], ["45"], ["43", "43"], ["43", "44", "45"]])
