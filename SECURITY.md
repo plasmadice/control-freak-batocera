@@ -12,7 +12,9 @@ The built-in Pygame system's shared gamelist points to a minimal, validated laun
 
 Updates use HTTPS with fixed repository/API paths, bounded GitHub-owned redirects, timeouts, response limits, detached signatures, safe ZIP extraction, and the existing journaled installer. Rollback verifies the complete retained predecessor and preserves service enablement/running state.
 
-The optional Web app uses a persistent device-local self-signed certificate and HTTPS only. This protects pairing tokens and session cookies from passive network capture, but it does not provide browser-trusted identity or prevent active first-use interception unless the user independently verifies and trusts the certificate.
+The optional Web app uses a persistent device-local self-signed certificate and HTTPS only. A six-digit PIN is stored only as a salted hash and direct login is throttled after five failures per source address; the separate one-time `/pair` route remains short-lived. Session and pairing credentials are random, stored only as salted hashes, and sent in Secure, HttpOnly, SameSite cookies or explicit local pairing URLs. This protects credentials from passive network capture, but it does not provide browser-trusted identity or prevent active first-use interception unless the user independently verifies and trusts the certificate.
+
+The optional Tailscale installer accepts only an architecture-specific static archive from `https://pkgs.tailscale.com/stable/`, requires the adjacent SHA-256 value, bounds download and member sizes, validates the two-file archive layout, and installs atomically below the dedicated Control Freak state tree. The checksum shares the same HTTPS origin as the archive, so it detects corruption but is not an independent signature. Existing system or `/userdata/tailscale` installations are used but never overwritten, shell input is not used, device names and tags are allow-listed, and Control Freak does not request or persist Tailscale auth keys.
 
 ## Supported versions
 

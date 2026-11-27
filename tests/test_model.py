@@ -132,7 +132,8 @@ def test_web_access_requires_confirmation_and_updates_dependents() -> None:
     assert model.row("web-access").value is True
     assert model.row("web-address").available is True
     assert model.row("web-address").value == "https://192.168.1.50:8787"
-    assert model.row("web-address").qr_value == "https://192.168.1.50:8787/pair?token=pair-token"
+    assert model.row("web-address").qr_value == "https://192.168.1.50:8787"
+    assert model.row("pairing-link").qr_value == "https://192.168.1.50:8787/pair?token=pair-token"
     assert model.row("web-address").reason == ""
     assert model.row("tailscale").available is True
     assert model.row("tailscale").reason == ""
@@ -186,6 +187,16 @@ def test_web_access_is_named_web_app() -> None:
     model = build_fixture_model()
     assert model.row("web-access").label == "Web app"
     assert "Web access" not in model.row("web-access").description
+
+
+def test_web_port_is_editable_only_while_web_app_is_off() -> None:
+    model = build_fixture_model(web_port=8443)
+    assert model.row("web-port").value == "8443"
+    assert model.row("web-port").available is True
+    model.sync_web(True, False, True, "pair", "123456")
+    assert model.row("web-port").available is False
+    assert model.row("web-pin").value == "123456"
+    assert model.row("web-pin-reset").available is True
 
 
 def test_running_web_app_restores_addresses_and_qr_codes() -> None:

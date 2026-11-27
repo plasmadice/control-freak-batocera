@@ -13,7 +13,7 @@ METADATA = "control-freak-release.json"
 RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 PACKAGE_FILES = (
     "__init__.py", "app.py", "audio.py", "input.py", "model.py", "preferences.py", "runtime.py",
-    "service.py", "stateio.py", "text.py", "ui.py", "updates.py", "web.py",
+    "service.py", "stateio.py", "tailscale.py", "text.py", "ui.py", "updates.py", "web.py",
     "assets/fonts/DejaVuSans.ttf", "assets/fonts/DejaVuSans-Bold.ttf", "assets/fonts/LICENSE.txt",
 )
 

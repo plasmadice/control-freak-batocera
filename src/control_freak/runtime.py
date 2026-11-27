@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
 import os
 import ssl
 import subprocess
@@ -116,14 +117,14 @@ def _set_service_enabled_serialized(enabled: bool, *, run, restore_audio, lifecy
     return enabled
 
 
-def web_health(*, open_url=urlopen) -> bool:
+def web_health(port: int = 8787, *, open_url=urlopen) -> bool:
     deadline = time.monotonic() + 3
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     while time.monotonic() < deadline:
         try:
-            with open_url("https://127.0.0.1:8787/health", timeout=0.3, context=context) as response:
+            with open_url(f"https://127.0.0.1:{port}/health", timeout=0.3, context=context) as response:
                 return response.status == 200
         except OSError:
             time.sleep(0.1)
@@ -134,6 +135,8 @@ def configure_web(
     enabled: bool,
     tailscale: bool,
     *,
+    port: int | None = None,
+    rotate_pin: bool = False,
     state_path: Path = STATE_PATH,
     run=subprocess.run,
     health=web_health,
@@ -143,24 +146,34 @@ def configure_web(
         assert len(held) == 3
         _directory_fd, _name, lock_fd = held
         with locked(state_path, lock_name="web-config.lock"):
-            return _configure_web_serialized(enabled, tailscale, state_path=state_path, run=run, health=health, lock_fd=lock_fd)
+            return _configure_web_serialized(enabled, tailscale, port=port, rotate_pin=rotate_pin, state_path=state_path, run=run, health=health, lock_fd=lock_fd)
 
 
 def _configure_web_serialized(
     enabled: bool,
     tailscale: bool,
     *,
+    port: int | None = None,
+    rotate_pin: bool = False,
     state_path: Path = STATE_PATH,
     run=subprocess.run,
     health=web_health,
     lock_fd: int | None = None,
 ) -> dict:
+    def healthy(selected_port: int) -> bool:
+        parameters = inspect.signature(health).parameters
+        if parameters:
+            return health(selected_port)
+        return health()
+
     with locked(state_path) as (directory_fd, name):
         previous = _read_state(directory_fd, name)
-        state = _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale)
-        was_running = bool(enabled and previous["enabled"] and health())
+        state = _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale, port=port, rotate_pin=rotate_pin)
+        port_changed = state["port"] != previous["port"]
+        was_running = bool(enabled and previous["enabled"] and not port_changed and healthy(previous["port"]))
         actions = (
             ("enable", "start") if enabled and not previous["enabled"]
+            else ("restart",) if enabled and port_changed
             else ("start",) if enabled and not was_running
             else ()
         )
@@ -172,7 +185,7 @@ def _configure_web_serialized(
             return False
 
     succeeded = all(invoke(action) for action in actions)
-    running = bool(enabled and succeeded and (was_running or health()))
+    running = bool(enabled and succeeded and (was_running or healthy(state["port"])))
     if enabled and not running:
         if not previous["enabled"]:
             invoke("stop")
@@ -180,7 +193,7 @@ def _configure_web_serialized(
         elif not was_running:
             invoke("stop")
         with locked(state_path) as (directory_fd, name):
-            persisted_state = {key: value for key, value in state.items() if key != "pairing_token"}
+            persisted_state = {key: value for key, value in state.items() if key not in {"pairing_token", "pin"}}
             if _read_state(directory_fd, name) == persisted_state:
                 write_json(directory_fd, name, previous)
         raise RuntimeError("The Web app did not become healthy")

@@ -8,6 +8,8 @@ Control Freak is an independent community project. It is not affiliated with, en
 
 - controller navigation using Batocera's EmulationStation mappings (South confirms, East goes back; Start/Select do nothing)
 - authenticated local Web app and optional existing-tailnet access
+- direct six-digit PIN login, a separate one-time browser-pairing route, and configurable HTTPS ports
+- UI-driven Tailscale installation and login without storing tailnet auth keys
 - persistent audio-output blacklist enforcement without changing physical audio configuration
 - Batocera service enablement and lifecycle management
 - anonymous signed updates from public GitHub Releases, authenticated offline release notes, and one verified rollback target
@@ -35,6 +37,7 @@ The Updates screen supports Stable and Nightly channels. Manual checks always pe
 Public discovery is credential-free at `plasmadice/control-freak-batocera` GitHub Releases. Forgejo remains the authoritative source repository; GitHub is a public mirror/publication endpoint. GitHub API fields and GitHub-rendered notes are never security authority—the pinned project key authenticates canonical metadata that binds the artifact, compatibility, notes, and runtime trust statement.
 
 See [RELEASING.md](RELEASING.md) for deterministic build/sign/publish steps and [SECURITY.md](SECURITY.md) for the trust model.
+Hardware-only service, Tailscale, and uninstall checks are recorded in [BATOCERA_VALIDATION.md](BATOCERA_VALIDATION.md).
 
 ## Run locally
 

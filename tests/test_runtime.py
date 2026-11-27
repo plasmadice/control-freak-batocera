@@ -129,6 +129,29 @@ def test_tailscale_change_does_not_restart_running_service(tmp_path: Path) -> No
     assert commands == []
 
 
+def test_web_port_change_restarts_service_and_persists_selected_port(tmp_path: Path) -> None:
+    commands = []
+    probes = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+
+    def health(port):
+        probes.append(port)
+        return True
+
+    path = tmp_path / "web.json"
+    configure_web(True, False, port=8787, state_path=path, run=run, health=health)
+    commands.clear()
+    state = configure_web(True, False, port=8443, state_path=path, run=run, health=health)
+
+    assert state["port"] == 8443
+    assert read_state(path)["port"] == 8443
+    assert commands == [["/usr/bin/batocera-services", "restart", "control_freak"]]
+    assert probes[-1] == 8443
+
+
 def test_service_enabled_uses_batocera_service_listing() -> None:
     def run(command, **kwargs):
         assert command == ["/usr/bin/batocera-services", "list", "user"]

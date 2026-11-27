@@ -16,7 +16,7 @@ import socket
 import ssl
 import stat
 import subprocess
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 import time
 from typing import cast
 
@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .audio import enforce as enforce_audio, outputs as audio_outputs, read_state as read_audio_state, set_sink_blocked
 from .stateio import locked, opened, read_json, write_json
+from .tailscale import setup as setup_tailscale, status as tailscale_status
 
 STATE_PATH = Path("/userdata/system/control-freak/web.json")
 TAILSCALE = Path("/usr/bin/tailscale")
@@ -35,6 +36,10 @@ OPENSSL = "/usr/bin/openssl"
 TLS_CERTIFICATE = "web-tls.crt"
 TLS_KEY = "web-tls.key"
 TLS_STATE = "web-tls.json"
+DEFAULT_PORT = 8787
+PORT_MIN = 1024
+PORT_MAX = 65535
+PIN_DIGITS = 6
 
 
 def _private_regular(directory_fd: int, name: str) -> bool:
@@ -90,7 +95,8 @@ def ensure_tls(state_path: Path, addresses: list[str]) -> tuple[Path, Path]:
 
 def _disabled_state() -> dict:
     return {
-        "version": 2, "enabled": False, "tailscale": False,
+        "version": 3, "enabled": False, "tailscale": False, "port": DEFAULT_PORT,
+        "pin_salt": "", "pin_hash": "",
         "pair_salt": "", "pair_hash": "", "pair_expires": 0,
         "session_salt": "", "session_hash": "",
     }
@@ -105,17 +111,28 @@ def _read_state(directory_fd: int, name: str) -> dict:
         value = read_json(directory_fd, name)
     except (OSError, ValueError, json.JSONDecodeError):
         return _disabled_state()
+    if isinstance(value, dict) and value.get("version") == 2:
+        legacy = {
+            "version": 3, "enabled": value.get("enabled"), "tailscale": value.get("tailscale"),
+            "port": DEFAULT_PORT, "pin_salt": "", "pin_hash": "",
+            "pair_salt": value.get("pair_salt"), "pair_hash": value.get("pair_hash"),
+            "pair_expires": value.get("pair_expires"), "session_salt": value.get("session_salt"),
+            "session_hash": value.get("session_hash"),
+        }
+        value = legacy
     if (
         not isinstance(value, dict)
         or set(value) != set(_disabled_state())
         or type(value.get("version")) is not int
-        or value["version"] != 2
+        or value["version"] != 3
         or type(value.get("enabled")) is not bool
         or type(value.get("tailscale")) is not bool
+        or type(value.get("port")) is not int
+        or not PORT_MIN <= value["port"] <= PORT_MAX
         or type(value.get("pair_expires")) not in {int, float}
-        or any(not isinstance(value.get(key), str) for key in ("pair_salt", "pair_hash", "session_salt", "session_hash"))
-        or any(value.get(key) and not HASH.fullmatch(value[key]) for key in ("pair_hash", "session_hash"))
-        or (value.get("enabled") and not (value["pair_hash"] or value["session_hash"]))
+        or any(not isinstance(value.get(key), str) for key in ("pin_salt", "pin_hash", "pair_salt", "pair_hash", "session_salt", "session_hash"))
+        or any(value.get(key) and not HASH.fullmatch(value[key]) for key in ("pin_hash", "pair_hash", "session_hash"))
+        or (value.get("enabled") and not (value["pin_hash"] or value["pair_hash"] or value["session_hash"]))
     ):
         return _disabled_state()
     return value
@@ -126,14 +143,22 @@ def read_state(path: Path) -> dict:
         return _read_state(directory_fd, name)
 
 
-def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: bool) -> dict:
+def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: bool, port: int | None = None, rotate_pin: bool = False) -> dict:
     current = _read_state(directory_fd, name)
+    selected_port = current["port"] if port is None else port
+    if type(selected_port) is not int or not PORT_MIN <= selected_port <= PORT_MAX:
+        raise ValueError("Web app port must be between 1024 and 65535")
     pairing_token = secrets.token_urlsafe(24) if enabled else ""
     pair_salt = secrets.token_hex(16) if enabled else ""
+    new_pin = f"{secrets.randbelow(10 ** PIN_DIGITS):0{PIN_DIGITS}d}" if enabled and (rotate_pin or not current["pin_hash"]) else ""
+    pin_salt = secrets.token_hex(16) if new_pin else current["pin_salt"] if enabled else ""
     state = {
         **_disabled_state(),
         "enabled": enabled,
         "tailscale": enabled and tailscale,
+        "port": selected_port,
+        "pin_salt": pin_salt,
+        "pin_hash": _credential_hash(pin_salt, new_pin) if new_pin else current["pin_hash"] if enabled else "",
         "pair_salt": pair_salt,
         "pair_hash": _credential_hash(pair_salt, pairing_token) if enabled else "",
         "pair_expires": time.time() + PAIRING_LIFETIME if enabled else 0,
@@ -141,12 +166,12 @@ def _update_state(directory_fd: int, name: str, *, enabled: bool, tailscale: boo
         "session_hash": current["session_hash"] if enabled else "",
     }
     write_json(directory_fd, name, state)
-    return {**state, "pairing_token": pairing_token}
+    return {**state, "pairing_token": pairing_token, "pin": new_pin}
 
 
-def update_state(path: Path, *, enabled: bool, tailscale: bool) -> dict:
+def update_state(path: Path, *, enabled: bool, tailscale: bool, port: int | None = None, rotate_pin: bool = False) -> dict:
     with locked(path) as (directory_fd, name):
-        return _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale)
+        return _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale, port=port, rotate_pin=rotate_pin)
 
 
 def csrf_token(token: str) -> str:
@@ -211,6 +236,12 @@ def _page(token: str) -> bytes:
         ) or "<p>No audio outputs are currently available.</p>"
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
         audio = "<p>Audio policy is unavailable. Use the Batocera app to inspect it.</p>"
+    try:
+        tail = tailscale_status()
+        tags = ",".join(str(item) for item in tail.get("tags", []))
+        tailscale = f'''<p>State: <strong>{escape(str(tail["state"]))}</strong></p><form method="post" action="/tailscale"><input type="hidden" name="csrf" value="{csrf_token(token)}"><label>Device name<input name="name" maxlength="63" value="{escape(str(tail.get("name") or socket.gethostname()), quote=True)}" required></label><label>Advertised tags<input name="tags" maxlength="639" value="{escape(tags, quote=True)}" placeholder="tag:arcade,tag:batocera"></label><button type="submit">Apply / log in</button></form><p><small>Tags are accepted only when your tailnet ACL permits them. Control Freak never stores an auth key.</small></p>'''
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
+        tailscale = "<p>Tailscale status is unavailable.</p>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>Control Freak</title>
@@ -220,16 +251,27 @@ def _page(token: str) -> bytes:
 main{{max-width:900px;margin:auto;padding:clamp(24px,6vw,72px)}} header{{display:flex;align-items:end;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:24px}}
 h1{{font-size:clamp(2.4rem,8vw,5rem);line-height:.95;letter-spacing:-.04em;margin:0}} .state{{color:var(--teal);font-weight:700}}
 section{{padding:32px 0}} h2{{font-size:1.1rem;margin:0 0 18px;color:var(--amber)}} dl{{margin:0}} div{{display:grid;grid-template-columns:minmax(9rem,1fr) 2fr;gap:24px;padding:18px 0;border-top:1px solid var(--line)}}
-dt{{color:var(--muted)}} dd{{margin:0;font-weight:700;overflow-wrap:anywhere}} .audio-row{{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:18px 0;border-top:1px solid var(--line)}} .audio-row span{{display:grid}} small{{color:var(--muted)}} button{{min-width:5rem;min-height:44px;border:1px solid var(--amber);background:transparent;color:var(--amber);font:inherit;font-weight:700;border-radius:4px}} button:focus-visible{{outline:3px solid var(--amber);outline-offset:4px}}
+dt{{color:var(--muted)}} dd{{margin:0;font-weight:700;overflow-wrap:anywhere}} .audio-row{{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:18px 0;border-top:1px solid var(--line)}} .audio-row span{{display:grid}} small{{color:var(--muted)}} label{{display:grid;gap:4px;margin:12px 0;color:var(--muted)}} input{{padding:10px;background:var(--ink);border:1px solid var(--line);color:var(--text);font:inherit}} button{{min-width:5rem;min-height:44px;border:1px solid var(--amber);background:transparent;color:var(--amber);font:inherit;font-weight:700;border-radius:4px}} button:focus-visible{{outline:3px solid var(--amber);outline-offset:4px}}
 @media(max-width:560px){{header{{display:block}} .state{{display:block;margin-top:18px}} div{{grid-template-columns:1fr;gap:4px}}}}
 </style></head><body><main><header><h1>Control<br>Freak</h1><span class="state">Web app online</span></header>
 <section><h2>Machine status</h2><dl><div><dt>Machine</dt><dd>{escape(status['machine'])}</dd></div><div><dt>Installed release</dt><dd>{escape(status['release'])}</dd></div><div><dt>Access</dt><dd>Authenticated local session</dd></div></dl></section>
 <section><h2>Blocked audio outputs</h2><p>This is the desired blacklist policy. Mute enforcement can fail independently.</p>{audio}</section>
+<section><h2>Tailscale setup</h2>{tailscale}</section>
 </main></body></html>""".encode()
+
+
+def _login_page(message: str = "") -> bytes:
+    notice = f'<p role="alert">{escape(message)}</p>' if message else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Control Freak sign in</title><style>
+:root{{--ink:#071019;--panel:#111f2b;--text:#f4f0e7;--muted:#afc0cb;--amber:#f2b84b;color-scheme:dark}}*{{box-sizing:border-box}}body{{margin:0;background:var(--ink);color:var(--text);font:18px/1.5 system-ui,sans-serif}}main{{max-width:32rem;margin:12vh auto;padding:2rem}}h1{{font-size:3rem;line-height:1;margin:0 0 1rem}}p{{color:var(--muted)}}label,input,button{{display:block;width:100%}}input{{font:2rem/1.2 ui-monospace,monospace;letter-spacing:.3em;padding:.7rem;margin:.5rem 0 1rem;background:var(--panel);border:1px solid var(--muted);color:var(--text)}}button{{min-height:48px;border:1px solid var(--amber);background:transparent;color:var(--amber);font:inherit;font-weight:700}}
+</style></head><body><main><h1>Control Freak</h1><p>Enter the six-digit PIN shown in the Batocera app.</p>{notice}<form method="post" action="/login"><label for="pin">Web app PIN</label><input id="pin" name="pin" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required><button type="submit">Open dashboard</button></form></main></body></html>""".encode()
 
 
 class Handler(BaseHTTPRequestHandler):
     state_path: Path
+    login_lock = Lock()
+    login_failures: dict[str, list[float]] = {}
 
     def log_message(self, format: str, *args) -> None:
         pass
@@ -297,36 +339,74 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.UNAUTHORIZED, b"Pairing link is invalid.", "text/plain; charset=utf-8")
             return
         session = self._session(state)
-        if not session:
-            self._send(HTTPStatus.UNAUTHORIZED, b"Open the pairing QR code from the Control Freak Batocera app.", "text/plain; charset=utf-8")
-            return
         if route.path != "/":
             self._send(HTTPStatus.NOT_FOUND)
             return
-        self._send(HTTPStatus.OK, _page(session))
+        self._send(HTTPStatus.OK, _page(session) if session else _login_page())
 
     def do_POST(self) -> None:
         state = read_state(self.state_path)
         session = self._session(state)
-        if not session or urlsplit(self.path).path != "/audio":
+        route = urlsplit(self.path).path
+        if route == "/login":
+            if not self._allowed(state):
+                self._send(HTTPStatus.FORBIDDEN)
+                return
+            now = time.monotonic()
+            client = self.client_address[0]
+            with self.login_lock:
+                failures = [moment for moment in self.login_failures.get(client, []) if now - moment < 300]
+                self.login_failures[client] = failures
+            if len(failures) >= 5:
+                self._send(HTTPStatus.TOO_MANY_REQUESTS, b"Too many PIN attempts. Try again in five minutes.", "text/plain; charset=utf-8", {"Retry-After": "300"})
+                return
+            form = self._form(256)
+            supplied = "" if form is None else form.get("pin", [""])[0]
+            if not re.fullmatch(r"[0-9]{6}", supplied) or not state["pin_hash"] or not hmac.compare_digest(_credential_hash(state["pin_salt"], supplied), state["pin_hash"]):
+                with self.login_lock:
+                    self.login_failures.setdefault(client, []).append(now)
+                time.sleep(0.35)
+                self._send(HTTPStatus.UNAUTHORIZED, _login_page("That PIN was not accepted."))
+                return
+            session = secrets.token_urlsafe(32)
+            salt = secrets.token_hex(16)
+            with locked(self.state_path) as (directory_fd, name):
+                current = _read_state(directory_fd, name)
+                if current != state:
+                    self._send(HTTPStatus.CONFLICT)
+                    return
+                write_json(directory_fd, name, {**current, "session_salt": salt, "session_hash": _credential_hash(salt, session)})
+            with self.login_lock:
+                self.login_failures.pop(client, None)
+            cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
+            self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
+            return
+        if not session or route not in {"/audio", "/tailscale"}:
             self._send(HTTPStatus.UNAUTHORIZED)
             return
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            length = -1
-        if not 0 <= length <= 4096 or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-            self._send(HTTPStatus.BAD_REQUEST)
-            return
-        try:
-            form = parse_qs(self.rfile.read(length).decode("utf-8", "strict"), keep_blank_values=True)
-        except UnicodeDecodeError:
+        form = self._form(4096)
+        if form is None:
             self._send(HTTPStatus.BAD_REQUEST)
             return
         supplied = form.get("csrf", [""])[0]
+        if not hmac.compare_digest(supplied, csrf_token(session)):
+            self._send(HTTPStatus.BAD_REQUEST)
+            return
+        if route == "/tailscale":
+            try:
+                result = setup_tailscale(form.get("name", [""])[0], form.get("tags", [""])[0])
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                self._send(HTTPStatus.CONFLICT, b"Tailscale setup could not be applied.", "text/plain; charset=utf-8")
+                return
+            login_url = str(result.get("login_url", ""))
+            if login_url:
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": login_url})
+            else:
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
+            return
         sink = form.get("sink", [""])[0]
         desired = form.get("blocked", [""])[0]
-        if not hmac.compare_digest(supplied, csrf_token(session)) or desired not in {"0", "1"}:
+        if desired not in {"0", "1"}:
             self._send(HTTPStatus.BAD_REQUEST)
             return
         try:
@@ -335,6 +415,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.CONFLICT, b"Audio policy could not be updated.", "text/plain; charset=utf-8")
             return
         self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
+
+    def _form(self, maximum: int) -> dict[str, list[str]] | None:
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= maximum or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            return None
+        try:
+            return parse_qs(self.rfile.read(length).decode("utf-8", "strict"), keep_blank_values=True)
+        except UnicodeDecodeError:
+            return None
 
 
 class BoundedTLSServer(ThreadingHTTPServer):
@@ -388,24 +480,29 @@ def make_server(address: tuple[str, int], state_path: Path = STATE_PATH) -> Boun
 def main() -> None:
     server = None
     thread = None
+    server_port = None
     while True:
-        enabled = read_state(STATE_PATH)["enabled"]
-        if enabled and server is None:
-            try:
-                server = make_server(("0.0.0.0", 8787))
-                thread = Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-            except OSError:
-                server = None
-                time.sleep(3)
-                continue
-        elif not enabled and server is not None:
+        state = read_state(STATE_PATH)
+        enabled = state["enabled"]
+        port = state["port"]
+        if server is not None and (not enabled or server_port != port):
             server.shutdown()
             server.server_close()
             if thread:
                 thread.join(timeout=2)
             server = None
             thread = None
+            server_port = None
+        if enabled and server is None:
+            try:
+                server = make_server(("0.0.0.0", port))
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                server_port = port
+            except OSError:
+                server = None
+                time.sleep(3)
+                continue
         try:
             enforce_audio()
         except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):

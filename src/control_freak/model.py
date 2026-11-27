@@ -78,6 +78,8 @@ class AppModel:
     web_runtime_available: bool = False
     tailscale_address: str | None = None
     web_token: str = ""
+    web_pin: str = ""
+    web_port: int = 8787
     overlay_title: str = ""
     overlay_pages: list[list[str]] = field(default_factory=list)
     overlay_page: int = 0
@@ -113,16 +115,34 @@ class AppModel:
         self.overlay_pages = [lines[index:index + 11] for index in range(0, len(lines), 11)] or [[""]]
         self.overlay_page = 0
 
-    def sync_web(self, enabled: bool, tailscale_enabled: bool, runtime_available: bool, token: str) -> None:
+    def sync_web(self, enabled: bool, tailscale_enabled: bool, runtime_available: bool, token: str, pin: str = "") -> None:
         self.web_runtime_available = runtime_available
         self.web_token = token
+        if pin:
+            self.web_pin = pin
         web = self.row("web-access")
         web.value = enabled
         address = self.row("web-address")
         address.available = enabled and runtime_available and bool(self.web_address)
         address.value = self.web_address if address.available else "Unavailable" if enabled else "Not running"
-        address.qr_value = f"{self.web_address}/pair?token={token}" if address.available and token else None
+        address.qr_value = self.web_address if address.available else None
         address.reason = "" if address.available else "No usable LAN address is available." if enabled and runtime_available else "The Web app did not start." if enabled else "Enable the Web app first."
+        port = self.row("web-port")
+        port.value = str(self.web_port)
+        port.available = not enabled
+        port.reason = "Turn off the Web app before changing its listening port." if enabled else ""
+        pin_row = self.row("web-pin")
+        pin_row.available = enabled and runtime_available
+        pin_row.value = self.web_pin or "Already configured"
+        pin_row.reason = "Enable the Web app first." if not enabled else "The PIN is hidden after leaving this screen; reset it if needed."
+        pin_reset = self.row("web-pin-reset")
+        pin_reset.available = enabled and runtime_available
+        pin_reset.reason = "Enable the Web app first." if not pin_reset.available else ""
+        pairing = self.row("pairing-link")
+        pairing.available = address.available and bool(token)
+        pairing.value = "Scan to pair" if pairing.available else "Unavailable"
+        pairing.qr_value = f"{self.web_address}/pair?token={token}" if pairing.available else None
+        pairing.reason = "Enable the Web app to issue a new one-time pairing link." if not pairing.available else ""
         tailscale = self.row("tailscale")
         tailscale.available = enabled and runtime_available and self.tailscale_address is not None
         tailscale.value = bool(tailscale_enabled and tailscale.available)
@@ -134,7 +154,7 @@ class AppModel:
         )
         tailscale_address = self.row("tailscale-address")
         tailscale_address.available = bool(tailscale.value)
-        tailscale_address.value = f"https://{self.tailscale_address}:8787" if tailscale.value else "Hidden"
+        tailscale_address.value = f"https://{self.tailscale_address}:{self.web_port}" if tailscale.value else "Hidden"
         tailscale_address.qr_value = f"{tailscale_address.value}/pair?token={token}" if tailscale.value and token else None
         tailscale_address.reason = "" if tailscale.value else "Enable Tailscale access to show this address."
 
@@ -220,8 +240,11 @@ def build_fixture_model(
     tailscale_address: str | None = None,
     web_runtime_available: bool = False,
     web_token: str = "",
+    web_pin: str = "",
+    web_port: int = 8787,
     web_enabled: bool = False,
     tailscale_enabled: bool = False,
+    tailscale_state: str = "Not installed",
     installed_version: str = "0.1.0-dev",
     update_channel: str = "stable",
     check_updates_daily: bool = True,
@@ -330,6 +353,13 @@ def build_fixture_model(
                         confirm="Enable the authenticated Web app on the local network? You can turn it off here at any time.",
                     ),
                     SettingRow("web-address", "Web address", "Shown with a pairing QR code after the Web app starts successfully.", RowKind.READONLY, "Not running", available=False, reason="Enable the Web app first."),
+                    SettingRow("web-port", "Web app port", "Choose the local HTTPS listening port while the Web app is off.", RowKind.CHOICE, str(web_port), ("8787", "8443", "9443")),
+                    SettingRow("web-pin", "Web app PIN", "Use this six-digit PIN to sign in directly from the Web address.", RowKind.READONLY, web_pin or "Not configured", available=False, reason="Enable the Web app first."),
+                    SettingRow("web-pin-reset", "Reset Web app PIN", "Create and display a new PIN. Existing browser sessions remain signed in.", RowKind.ACTION, "Reset PIN", available=False, reason="Enable the Web app first.", confirm="Reset the Web app PIN? Browsers that are already signed in will remain authorized."),
+                    SettingRow("pairing-link", "Pair another browser", "One-time pairing route retained for quickly authorizing another browser.", RowKind.READONLY, "Unavailable", available=False, reason="Enable the Web app first."),
+                    SettingRow("tailscale-state", "Tailscale status", "Current local Tailscale daemon and login state.", RowKind.READONLY, tailscale_state),
+                    SettingRow("tailscale-install", "Install Tailscale", "Download a checksum-verified official static build into Control Freak's managed data directory.", RowKind.ACTION, "Install", available=not tailscale_installed, reason="Tailscale is already installed." if tailscale_installed else "", confirm="Install Tailscale from the official static package service? Existing Tailscale installations are never replaced."),
+                    SettingRow("tailscale-login", "Set up Tailscale", "Start or update login using this Batocera machine name. Tailnet ACLs decide whether advertised tags are permitted.", RowKind.ACTION, "Log in", available=tailscale_installed and tailscale_address is None, reason="Install Tailscale first." if not tailscale_installed else "Already connected." if tailscale_address else ""),
                     SettingRow("tailscale", "Tailscale access", "Allow the Web app on the existing tailnet without making it public.", RowKind.TOGGLE, False, available=False, reason="Tailscale is not installed or connected on this machine." if tailscale_address is None else "The Web app must be enabled first."),
                     SettingRow("tailscale-address", "Tailscale address", "Shown with a pairing QR code only while Tailscale access is enabled.", RowKind.READONLY, "Hidden", available=False, reason="Enable Tailscale access to show this address."),
                 ],
@@ -362,13 +392,17 @@ def build_fixture_model(
                 "Diagnostics and carefully bounded machine actions.",
                 [
                     SettingRow("batocera-service", "Batocera service", "Start Control Freak automatically with Batocera. This keeps the Web app and audio-output blacklist enforcement available in the background.", RowKind.TOGGLE, service_enabled, confirm="Enable the Control Freak Batocera service at startup?"),
+                    SettingRow("uninstall-keep", "Uninstall; keep configuration", "Remove Control Freak while retaining device configuration for a later reinstall.", RowKind.ACTION, "Uninstall", confirm="Uninstall Control Freak and keep its configuration? The app will close when removal begins."),
+                    SettingRow("uninstall-all", "Uninstall; remove everything", "Remove Control Freak and all of its configuration, credentials, logs, and managed Tailscale files.", RowKind.ACTION, "Remove everything", level="danger", confirm="Permanently remove Control Freak and all of its data? This cannot be undone."),
                 ],
             ),
         ],
-        web_address=f"https://{lan_address}:8787" if lan_address else "",
+        web_address=f"https://{lan_address}:{web_port}" if lan_address else "",
         web_runtime_available=web_runtime_available,
         tailscale_address=tailscale_address,
         web_token=web_token,
+        web_pin=web_pin,
+        web_port=web_port,
     )
-    model.sync_web(web_enabled, tailscale_enabled, web_runtime_available, web_token)
+    model.sync_web(web_enabled, tailscale_enabled, web_runtime_available, web_token, web_pin)
     return model

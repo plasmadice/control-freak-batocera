@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future
 import ipaddress
+import inspect
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from .input import EventRouter, configure_sdl_controllers
 from .model import Action, Confirmation, build_fixture_model
 from .preferences import read_state as read_preferences, update_state as update_preferences
 from .runtime import configure_web, read_service_enabled, set_service_enabled, web_health
+from .tailscale import install as install_tailscale, setup as setup_tailscale, status as tailscale_status
 from .updates import UpdateError, cached_notes, check_for_update, daily_check, install_candidate
 from .ui import HEIGHT, WIDTH, clear_font_cache, render
 from .web import read_state, update_state as update_web_state
@@ -54,14 +56,21 @@ def _display_mode(windowed: bool, desktop_sizes: list[tuple[int, int]]) -> tuple
 
 def _apply_web_change(model, before: tuple[bool, bool], after: tuple[bool, bool], configure=configure_web) -> bool:
     try:
-        state = configure(after[0], after[1])
+        parameters = inspect.signature(configure).parameters
+        if "port" in parameters or any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+            state = configure(after[0], after[1], port=model.web_port)
+        else:
+            state = configure(after[0], after[1])
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
         model.sync_web(before[0], before[1], model.web_runtime_available, model.web_token)
         message = f"Could not update Web app: {exc}"
         model.row("web-access").description = message
         model.current_row.description = message
         return False
-    model.sync_web(state["enabled"], state["tailscale"], state["running"], state.get("pairing_token", model.web_token))
+    model.web_port = state.get("port", model.web_port)
+    if model.web_address:
+        model.web_address = model.web_address.rsplit(":", 1)[0] + f":{model.web_port}"
+    model.sync_web(state["enabled"], state["tailscale"], state["running"], state.get("pairing_token", model.web_token), state.get("pin", ""))
     return True
 
 
@@ -201,7 +210,10 @@ def _tailscale_ipv4() -> str | None:
 
 
 def _refresh_pairing(path: Path, state: dict, issue=update_web_state) -> str:
-    return issue(path, enabled=state["enabled"], tailscale=state["tailscale"])["pairing_token"]
+    settings = {"enabled": state["enabled"], "tailscale": state["tailscale"]}
+    if "port" in state:
+        settings["port"] = state["port"]
+    return issue(path, **settings)["pairing_token"]
 
 
 def _installed_version(path: Path = Path("/userdata/system/control-freak/app/current.json")) -> str:
@@ -232,10 +244,15 @@ def run(windowed: bool = False) -> None:
     clock = pygame.time.Clock()
     ip_address = _local_ipv4()
     tailscale_address = _tailscale_ipv4()
+    try:
+        tailscale_details = tailscale_status()
+        tailscale_address = str(tailscale_details.get("ip") or "") or tailscale_address
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
+        tailscale_details = {"installed": TAILSCALE.exists(), "state": "Unavailable"}
     web_state_path = Path("/userdata/system/control-freak/web.json")
     web_state = read_state(web_state_path)
     preferences = read_preferences()
-    web_running = bool(web_state["enabled"] and web_health())
+    web_running = bool(web_state["enabled"] and web_health(web_state["port"]))
     web_token = ""
     if web_running:
         try:
@@ -275,8 +292,11 @@ def run(windowed: bool = False) -> None:
         ip_address,
         _connection_type(),
         tailscale_address=tailscale_address,
+        tailscale_installed=bool(tailscale_details.get("installed")),
+        tailscale_state=str(tailscale_details.get("state", "Unavailable")),
         web_runtime_available=web_running,
         web_token=web_token,
+        web_port=web_state["port"],
         web_enabled=web_state["enabled"],
         tailscale_enabled=web_state["tailscale"],
         installed_version=installed,
@@ -300,6 +320,7 @@ def run(windowed: bool = False) -> None:
         for action in router.actions(events):
             confirmation_before = model.pending_confirmation is not None
             before = (bool(model.row("web-access").value), bool(model.row("tailscale").value))
+            before_port = model.web_port
             before_audio = {
                 row.id: bool(row.value)
                 for section in model.sections
@@ -312,8 +333,12 @@ def run(windowed: bool = False) -> None:
             )
             before_service = bool(model.row("batocera-service").value)
             model.dispatch(action)
+            try:
+                model.web_port = int(model.row("web-port").value)
+            except ValueError:
+                model.web_port = before_port
             after = (bool(model.row("web-access").value), bool(model.row("tailscale").value))
-            if after != before:
+            if after != before or model.web_port != before_port:
                 _apply_web_change(model, before, after)
             after_audio = {
                 row.id: bool(row.value)
@@ -373,6 +398,42 @@ def run(windowed: bool = False) -> None:
                     model.row("rollback").value = previous or "Unavailable"
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     model.row("rollback").description = f"Rollback failed safely: {exc}"
+            elif requested == "tailscale-install" and confirmation_before:
+                try:
+                    details = install_tailscale()
+                    model.row("tailscale-install").available = False
+                    model.row("tailscale-install").reason = "Tailscale is installed."
+                    model.row("tailscale-state").value = str(details.get("state", "Stopped"))
+                    model.row("tailscale-login").available = True
+                    model.row("tailscale-login").reason = ""
+                except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                    model.row("tailscale-install").description = f"Tailscale installation failed safely: {exc}"
+            elif requested == "tailscale-login":
+                try:
+                    details = setup_tailscale(socket.gethostname())
+                    model.row("tailscale-state").value = str(details.get("state", "Needs login"))
+                    login_url = str(details.get("login_url", ""))
+                    model.show_overlay("Tailscale login", login_url or "Tailscale setup completed. The session state will refresh the next time Control Freak opens.")
+                except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                    model.row("tailscale-login").description = f"Tailscale setup failed: {exc}"
+            elif requested == "web-pin-reset" and confirmation_before:
+                try:
+                    state = configure_web(True, bool(model.row("tailscale").value), port=model.web_port, rotate_pin=True)
+                    model.sync_web(True, state["tailscale"], state["running"], state.get("pairing_token", model.web_token), state["pin"])
+                except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                    model.row("web-pin-reset").description = f"PIN reset failed safely: {exc}"
+            elif requested in {"uninstall-keep", "uninstall-all"} and confirmation_before:
+                command = ["/usr/bin/python3", str(INSTALLER), "--root", str(USERDATA), "--uninstall"]
+                if requested == "uninstall-all":
+                    command.append("--purge-data")
+                try:
+                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300, check=False)
+                    if result.returncode:
+                        detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "installer refused the request"
+                        raise RuntimeError(detail[:240])
+                    model.running = False
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    model.row(requested).description = f"Uninstall failed safely: {exc}"
 
         if pending_update_check is not None and pending_update_check.done():
             pending_update = _finish_update_check(model, pending_update_check)

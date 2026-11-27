@@ -17,7 +17,7 @@ import zipfile
 import pytest
 
 import deploy.install_batocera as installer
-from deploy.install_batocera import install, rollback, rollback_info, uninstall
+from deploy.install_batocera import install, purge_data, rollback, rollback_info, uninstall
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +88,41 @@ def copied_source(tmp_path: Path, source_root: Path) -> Path:
     target = tmp_path / "source"
     shutil.copytree(source_root, target, ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache"))
     return target
+
+
+def test_purge_data_removes_only_validated_dedicated_state_and_managed_tailscale_service(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (state / "web.json").write_text("{}")
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.parent.mkdir(parents=True)
+    (tmp_path / "system").chmod(0o755)
+    service.parent.chmod(0o700)
+    service.write_text(installer.TAILSCALE_SERVICE)
+    service.chmod(0o755)
+    commands = []
+    monkeypatch.setattr(installer.subprocess, "run", lambda command, **_kwargs: commands.append(command) or SimpleNamespace(returncode=0))
+
+    assert purge_data(tmp_path) == []
+    assert not state.exists()
+    assert not service.exists()
+    assert [command[1] for command in commands] == ["stop", "disable"]
+
+
+def test_purge_data_refuses_unknown_tailscale_service(tmp_path: Path) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    service = tmp_path / installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME
+    service.parent.mkdir(parents=True)
+    (tmp_path / "system").chmod(0o755)
+    service.parent.chmod(0o700)
+    service.write_text("foreign")
+    service.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="unknown managed Tailscale service"):
+        purge_data(tmp_path)
 
 
 def test_verified_predecessor_can_be_rolled_back_through_activation_journal(tmp_path: Path, source_root: Path) -> None:
@@ -2186,7 +2221,7 @@ def test_uninstall_recovers_interrupted_lifecycle_update(tmp_path: Path, source_
     private = resign_source(source)
     root = tmp_path / "root"
     install(root, source, "one", "stable")
-    (source / "assets/control-freak-logo-4.png").write_bytes((source / "assets/control-freak-logo-5.png").read_bytes())
+    (source / "assets/control-freak-logo-4.png").write_bytes((source / "assets/control-freak-logo-4.png").read_bytes() + b"updated")
     resign_source(source, private)
     real = installer._atomic_write_at
 

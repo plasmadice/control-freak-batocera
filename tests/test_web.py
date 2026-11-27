@@ -84,6 +84,58 @@ def request(server, path: str, cookie: str = "") -> tuple[int, dict[str, str], b
     return result
 
 
+def post(server, path: str, values: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+    connection = http.client.HTTPSConnection("127.0.0.1", server.server_port, timeout=2, context=ssl._create_unverified_context())
+    body = urlencode(values)
+    connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+    response = connection.getresponse()
+    result = response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+    connection.close()
+    return result
+
+
+def test_pin_login_opens_dashboard_without_consuming_pairing_route(tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert state["pin"].isdigit() and len(state["pin"]) == 6
+        assert state["pin"] not in state_path.read_text()
+        assert post(server, "/login", {"pin": "000000"})[0] == 401
+        status, headers, _body = post(server, "/login", {"pin": state["pin"]})
+        assert status == 303
+        assert headers["location"] == "/"
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        assert request(server, "/", cookie)[0] == 200
+        assert request(server, f'/pair?token={state["pairing_token"]}')[0] == 303
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_pin_login_is_rate_limited(tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    update_state(state_path, enabled=True, tailscale=False)
+    web.Handler.login_failures.clear()
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for _ in range(5):
+            assert post(server, "/login", {"pin": "999999"})[0] == 401
+        status, headers, _body = post(server, "/login", {"pin": "999999"})
+        assert status == 429
+        assert headers["retry-after"] == "300"
+    finally:
+        web.Handler.login_failures.clear()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_pairing_is_one_time_and_session_is_independent_and_hashed(tmp_path: Path) -> None:
     state_path = tmp_path / "web.json"
     state = update_state(state_path, enabled=True, tailscale=False)
@@ -92,7 +144,8 @@ def test_pairing_is_one_time_and_session_is_independent_and_hashed(tmp_path: Pat
     thread.start()
     try:
         status, _headers, _body = request(server, "/")
-        assert status == 401
+        assert status == 200
+        assert b"Enter the six-digit PIN" in _body
 
         pairing_token = state["pairing_token"]
         persisted = state_path.read_text()

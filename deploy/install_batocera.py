@@ -84,6 +84,19 @@ RUNTIME_LOCK = "web.lock"
 RUNTIME_LOCKOUT = "runtime.lockout"
 INSTALL_ACTIVATION = "install-activation.json"
 SERVICE_CODE = "import os,runpy,sys;sys.path.insert(0,'/proc/self/fd/'+os.environ['CONTROL_FREAK_BUNDLE_FD']);runpy.run_module('control_freak.service',run_name='__main__')"
+TAILSCALE_SERVICE_NAME = "control_freak_tailscale"
+TAILSCALE_SERVICE = """#!/bin/sh
+DAEMON=/userdata/system/control-freak/tailscale/tailscaled
+STATE=/userdata/system/control-freak/tailscale/state
+PID=/var/run/control-freak-tailscaled.pid
+case "$1" in
+start) mkdir -p "$STATE" /var/run/tailscale; start-stop-daemon -S -q -b -m -p "$PID" -x "$DAEMON" -- --state="$STATE/tailscaled.state" --socket=/var/run/tailscale/tailscaled.sock ;;
+stop) start-stop-daemon -K -q -p "$PID" --remove-pidfile ;;
+restart) "$0" stop; "$0" start ;;
+status) test -s "$PID" && kill -0 "$(cat "$PID")" ;;
+*) exit 2 ;;
+esac
+"""
 SYSTEMS_OVERLAY = """<?xml version="1.0"?>
 <systemList/>
 """
@@ -2733,6 +2746,57 @@ def uninstall(userdata: Path, dry_run: bool = False) -> list[str]:
         os.close(pygame_fd)
 
 
+def purge_data(userdata: Path, dry_run: bool = False) -> list[str]:
+    """Remove the dedicated Control Freak state tree after a validated uninstall."""
+    root = _safe_root(userdata)
+    state = root / APP_PARENT_REL
+    if not state.exists() and not state.is_symlink():
+        return []
+    if state.is_symlink() or not state.is_dir():
+        raise RuntimeError("Refusing unknown Control Freak state root")
+    if (state / "app").exists() or (state / "app").is_symlink():
+        raise RuntimeError("Uninstall Control Freak before removing its data")
+    state_fd = _open_owned_dir(state)
+    os.close(state_fd)
+    tailscale_service = root / SERVICES_REL / TAILSCALE_SERVICE_NAME
+    services_fd = None
+    if tailscale_service.exists() or tailscale_service.is_symlink():
+        services_fd = _prepare_owned_directory(root, SERVICES_REL, create=False, normalize=False)
+        service_data, info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o777 != 0o755
+            or service_data != TAILSCALE_SERVICE.encode()
+        ):
+            os.close(services_fd)
+            raise RuntimeError("Refusing unknown managed Tailscale service")
+    if dry_run:
+        if services_fd is not None:
+            os.close(services_fd)
+        return [f"remove {APP_PARENT_REL} configuration and managed Tailscale service"]
+    if services_fd is not None:
+        stopped = subprocess.run(["/usr/bin/batocera-services", "stop", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if stopped.returncode:
+            running = subprocess.run(["/usr/bin/batocera-services", "status", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if running.returncode == 0:
+                os.close(services_fd)
+                raise RuntimeError("Could not stop managed Tailscale service")
+        disabled = subprocess.run(["/usr/bin/batocera-services", "disable", TAILSCALE_SERVICE_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if disabled.returncode:
+            os.close(services_fd)
+            raise RuntimeError("Could not disable managed Tailscale service")
+        current, current_info = _read_at(services_fd, TAILSCALE_SERVICE_NAME)
+        if not _same_file(info, current_info) or current != TAILSCALE_SERVICE.encode():
+            os.close(services_fd)
+            raise RuntimeError("Managed Tailscale service changed during removal")
+        os.unlink(TAILSCALE_SERVICE_NAME, dir_fd=services_fd)
+        os.fsync(services_fd)
+        os.close(services_fd)
+    shutil.rmtree(state)
+    return []
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Install or update Control Freak on Batocera")
     parser.add_argument("--root", type=Path, default=Path("/userdata"))
@@ -2742,18 +2806,24 @@ def main() -> None:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--purge-data", action="store_true", help="with --uninstall, also remove all Control Freak configuration")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--rollback-info", action="store_true")
     args = parser.parse_args()
     if sum((args.uninstall, args.rollback, args.rollback_info)) > 1:
         parser.error("choose only one lifecycle action")
+    if args.purge_data and not args.uninstall:
+        parser.error("--purge-data requires --uninstall")
     if args.rollback_info:
         previous = rollback_info(args.root)
         operations = [] if previous is None else [previous]
     elif args.rollback:
         operations = rollback(args.root)
     elif args.uninstall:
+        if args.purge_data:
+            purge_data(args.root, True)
         operations = uninstall(args.root, args.dry_run)
+        operations += purge_data(args.root, args.dry_run) if args.purge_data else []
     else:
         if not args.release_id:
             parser.error("--release-id is required for install")

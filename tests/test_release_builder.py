@@ -32,7 +32,7 @@ def release_source(tmp_path: Path) -> Path:
         **{f"assets/control-freak-logo-{number}.png": b"logo" for number in range(1, 7)},
         **{f"src/control_freak/{name}.py": b"" for name in (
             "__init__", "app", "audio", "input", "model", "preferences", "runtime",
-            "service", "stateio", "text", "ui", "updates", "web",
+            "service", "stateio", "tailscale", "text", "ui", "updates", "web",
         )},
         "src/control_freak/assets/fonts/DejaVuSans.ttf": b"font",
         "src/control_freak/assets/fonts/DejaVuSans-Bold.ttf": b"font",
