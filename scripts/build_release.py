@@ -48,17 +48,34 @@ def _sources(source: Path) -> list[Path]:
     return paths
 
 
-def _source_tree(source: Path, files: list[dict]) -> str:
+def _source_tree(source: Path) -> str:
     result = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True, check=False)
     candidate = result.stdout.strip()
-    if result.returncode == 0 and GIT_TREE.fullmatch(candidate):
-        top = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
-        dirty = subprocess.run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True, check=False)
-        if top.returncode or Path(top.stdout.strip()).resolve() != source or dirty.returncode or dirty.stdout:
-            raise RuntimeError("release source must be the clean final Git tree")
-        return candidate
-    # Test/source exports without .git still receive a deterministic tree identity.
-    return hashlib.sha1(_canonical({"files": files}), usedforsecurity=False).hexdigest()
+    top = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
+    dirty = subprocess.run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True, check=False)
+    index_tree = subprocess.run(["git", "-C", str(source), "write-tree"], capture_output=True, text=True, check=False)
+    submodules = subprocess.run(["git", "-C", str(source), "submodule", "status", "--recursive"], capture_output=True, text=True, check=False)
+    if (
+        result.returncode
+        or not GIT_TREE.fullmatch(candidate)
+        or top.returncode
+        or Path(top.stdout.strip()).resolve() != source
+        or dirty.returncode
+        or dirty.stdout
+        or index_tree.returncode
+        or index_tree.stdout.strip() != candidate
+        or submodules.returncode
+        or submodules.stdout
+    ):
+        raise RuntimeError("release source must be the clean final Git tree without submodules")
+    return candidate
+
+
+def _tree_blob(source: Path, tree: str, relative: str) -> bytes:
+    result = subprocess.run(["git", "-C", str(source), "show", f"{tree}:{relative}"], capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError("release input is not present in the resolved Git tree")
+    return result.stdout
 
 
 def _tailscale_provenance(source: Path) -> dict:
@@ -77,14 +94,18 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
     if not RELEASE_ID.fullmatch(release_id) or channel not in {"stable", "nightly"} or not batocera or len(batocera) != len(set(batocera)) or set(batocera) - {"43", "44"} or type(sequence) is not int or sequence < 1 or len(notes.encode()) > 16384:
         raise ValueError("invalid release metadata")
     source = source.resolve()
+    paths = _sources(source)
+    source_tree = _source_tree(source)
     output.mkdir(parents=True, exist_ok=True)
     artifact = output / ARTIFACT
     files = []
     with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path in _sources(source):
+        for path in paths:
             relative = path.relative_to(source).as_posix()
             name = f"control-freak-release/{relative}"
             data = path.read_bytes()
+            if data != _tree_blob(source, source_tree, relative):
+                raise RuntimeError("release input does not match the resolved Git tree")
             mode = 0o755 if relative == "deploy/control_freak" else 0o444 if relative in {"deploy/release-trust.json", "deploy/release-trust.sig"} else 0o644
             info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -92,6 +113,8 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
             info.create_system = 3
             archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
             files.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode})
+    if _source_tree(source) != source_tree:
+        raise RuntimeError("release source changed while building")
     artifact_data = artifact.read_bytes()
     trust = (source / "deploy/release-trust.json").read_bytes()
     inputs_sha256 = hashlib.sha256(_canonical({"files": files})).hexdigest()
@@ -105,7 +128,7 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
         "notes": notes,
         "runtime": {
             "trust_sha256": hashlib.sha256(trust).hexdigest(),
-            "source_tree": _source_tree(source, files),
+            "source_tree": source_tree,
             "inputs_sha256": inputs_sha256,
             "tailscale": _tailscale_provenance(source),
         },

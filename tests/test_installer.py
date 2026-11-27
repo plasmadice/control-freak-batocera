@@ -263,6 +263,49 @@ def test_purge_recovery_clears_durable_empty_quarantine_created_before_journal(t
     assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
 
 
+def test_recovery_fsyncs_both_rename_directories_before_service_phase(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / installer.APP_PARENT_REL
+    state.mkdir(parents=True)
+    state.chmod(0o755)
+    (tmp_path / "system").chmod(0o755)
+    quarantine = ".purge-" + "d" * 24
+    (state / quarantine).mkdir(mode=0o700)
+    (state / "web.json").write_text("irreplaceable")
+    (state / installer.PURGE_JOURNAL).write_bytes(installer._json_bytes({
+        "version": 2, "phase": "moving", "quarantine": quarantine, "names": ["web.json"],
+        "service": False, "enabled": False, "running": False,
+    }))
+    (state / installer.PURGE_JOURNAL).chmod(0o600)
+    synced: set[tuple[int, int]] = set()
+    real_fsync = installer.os.fsync
+    real_journal = installer._purge_journal
+    interrupted = False
+
+    def fsync(fd):
+        info = installer.os.fstat(fd)
+        synced.add((info.st_dev, info.st_ino))
+        real_fsync(fd)
+
+    def journal(directory_fd, value, phase):
+        nonlocal interrupted
+        if phase == "service" and not interrupted:
+            interrupted = True
+            assert (state.stat().st_dev, state.stat().st_ino) in synced
+            assert ((state / quarantine).stat().st_dev, (state / quarantine).stat().st_ino) in synced
+            assert (state / quarantine / "web.json").read_text() == "irreplaceable"
+            raise RuntimeError("simulated power loss")
+        return real_journal(directory_fd, value, phase)
+
+    monkeypatch.setattr(installer.os, "fsync", fsync)
+    monkeypatch.setattr(installer, "_purge_journal", journal)
+    with pytest.raises(RuntimeError, match="power loss"):
+        purge_data(tmp_path)
+    assert (state / quarantine / "web.json").read_text() == "irreplaceable"
+
+    assert purge_data(tmp_path) == []
+    assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
+
+
 @pytest.mark.parametrize(("enabled", "running"), [(True, True), (False, True), (False, False)])
 def test_purge_preserves_exact_service_state_until_success(tmp_path: Path, monkeypatch, enabled: bool, running: bool) -> None:
     state = tmp_path / installer.APP_PARENT_REL

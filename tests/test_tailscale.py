@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import tarfile
 from types import SimpleNamespace
 
@@ -247,6 +248,47 @@ def test_known_manifest_version_is_atomically_upgraded(monkeypatch, tmp_path: Pa
     assert json.loads((root / "install.json").read_text())["tailscale_version"] == tailscale.PINNED_VERSION
 
 
+def test_upgrade_journal_is_durable_before_daemon_stop_and_tracks_all_phases(monkeypatch, tmp_path: Path) -> None:
+    root, service = managed_paths(monkeypatch, tmp_path)
+    root.mkdir(mode=0o755)
+    for name in ("tailscale", "tailscaled"):
+        (root / name).write_bytes(b"old-known")
+        (root / name).chmod(0o755)
+    old_archive = "9" * 64
+    monkeypatch.setitem(tailscale.PINNED_RELEASES, "1.0.0", {"amd64": old_archive})
+    _write_managed_manifest(root, "1.0.0", old_archive)
+    service.write_text(tailscale.SERVICE_TEXT)
+    service.chmod(0o755)
+    archive = archive_bytes(b"new-pinned")
+    monkeypatch.setitem(tailscale.PINNED_SHA256, "amd64", hashlib.sha256(archive).hexdigest())
+    monkeypatch.setattr(tailscale, "_download", lambda *_args: archive)
+    runner = ServiceRunner(service, enabled=True, running=True)
+    write_journal = tailscale._write_upgrade_journal
+    service_action = tailscale._service_action
+    events = []
+
+    def record_journal(parent_fd, journal, phase):
+        value = write_journal(parent_fd, journal, phase)
+        events.append(("phase", phase))
+        return value
+
+    def record_action(action, *, run):
+        if action == "stop":
+            value = json.loads((root.parent / tailscale.UPGRADE_JOURNAL).read_text())
+            assert value["phase"] == "prepared"
+        events.append(("action", action))
+        return service_action(action, run=run)
+
+    monkeypatch.setattr(tailscale, "_write_upgrade_journal", record_journal)
+    monkeypatch.setattr(tailscale, "_service_action", record_action)
+    tailscale.install(run=runner)
+
+    phases = [value for kind, value in events if kind == "phase"]
+    assert phases == ["prepared", "service-stopped", "payload-ready", "old-renamed", "new-renamed", "verified", "completed"]
+    assert events.index(("phase", "prepared")) < events.index(("action", "stop"))
+    assert not (root.parent / tailscale.UPGRADE_JOURNAL).exists()
+
+
 def test_exact_pre_manifest_layout_is_migrated_only_with_legacy_service(monkeypatch, tmp_path: Path) -> None:
     root, service = managed_paths(monkeypatch, tmp_path)
     root.mkdir(mode=0o755)
@@ -338,7 +380,7 @@ def test_interrupted_managed_upgrade_journal_restores_backup(monkeypatch, tmp_pa
     service.chmod(0o755)
     runner = ServiceRunner(service, enabled=False, running=False)
     (root.parent / tailscale.UPGRADE_JOURNAL).write_text(json.dumps({
-        "version": 1, "backup": backup.name, "staging": staging.name,
+        "version": 1, "phase": "new-renamed", "backup": backup.name, "staging": staging.name,
         "service": True, "enabled": False, "running": True,
     }) + "\n")
     (root.parent / tailscale.UPGRADE_JOURNAL).chmod(0o600)
@@ -352,3 +394,223 @@ def test_interrupted_managed_upgrade_journal_restores_backup(monkeypatch, tmp_pa
     assert not backup.exists() and not staging.exists()
     assert not (root.parent / tailscale.UPGRADE_JOURNAL).exists()
     assert (runner.enabled, runner.running) == (False, True)
+
+
+@pytest.mark.parametrize("phase", ["prepared", "service-stopped", "payload-ready", "old-renamed", "new-renamed", "verified", "restoring"])
+def test_upgrade_recovery_restores_every_interrupted_phase(monkeypatch, tmp_path: Path, phase: str) -> None:
+    root, service = managed_paths(monkeypatch, tmp_path)
+    backup = root.with_name(".tailscale-backup-deadbeef")
+    staging = root.with_name(".tailscale-install-deadbeef")
+    staging.mkdir(mode=0o700)
+    if phase in {"old-renamed", "new-renamed", "verified"}:
+        backup.mkdir(mode=0o755)
+        (backup / "identity").write_text("old")
+    else:
+        root.mkdir(mode=0o755)
+        (root / "identity").write_text("old")
+    if phase in {"new-renamed", "verified"}:
+        root.mkdir(mode=0o755)
+        (root / "identity").write_text("new")
+    service.write_text(tailscale.SERVICE_TEXT)
+    service.chmod(0o755)
+    runner = ServiceRunner(service, enabled=True, running=False)
+    (root.parent / tailscale.UPGRADE_JOURNAL).write_text(json.dumps({
+        "version": 1, "phase": phase, "backup": backup.name, "staging": staging.name,
+        "service": True, "enabled": False, "running": True,
+    }) + "\n")
+    (root.parent / tailscale.UPGRADE_JOURNAL).chmod(0o600)
+
+    parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tailscale._recover_managed_upgrade(parent_fd, run=runner)
+        tailscale._recover_managed_upgrade(parent_fd, run=runner)
+    finally:
+        os.close(parent_fd)
+
+    assert (root / "identity").read_text() == "old"
+    assert not backup.exists() and not staging.exists()
+    assert (runner.enabled, runner.running) == (False, True)
+
+
+def test_completed_upgrade_recovery_is_idempotent_after_journal_unlink_failure(monkeypatch, tmp_path: Path) -> None:
+    root, service = managed_paths(monkeypatch, tmp_path)
+    root.mkdir(mode=0o755)
+    for name in ("tailscale", "tailscaled"):
+        (root / name).write_bytes(b"new")
+        (root / name).chmod(0o755)
+    _write_managed_manifest(root, tailscale.PINNED_VERSION, tailscale.PINNED_SHA256["amd64"])
+    backup = root.with_name(".tailscale-backup-deadbeef")
+    backup.mkdir(mode=0o755)
+    staging = root.with_name(".tailscale-install-deadbeef")
+    staging.mkdir(mode=0o700)
+    service.write_text(tailscale.SERVICE_TEXT)
+    service.chmod(0o755)
+    runner = ServiceRunner(service)
+    journal_path = root.parent / tailscale.UPGRADE_JOURNAL
+    journal_path.write_text(json.dumps({
+        "version": 1, "phase": "completed", "backup": backup.name, "staging": staging.name,
+        "service": True, "enabled": False, "running": False,
+    }) + "\n")
+    journal_path.chmod(0o600)
+    unlink = os.unlink
+    failed = False
+
+    def interrupt_unlink(path, *args, **kwargs):
+        nonlocal failed
+        if path == tailscale.UPGRADE_JOURNAL and not failed:
+            failed = True
+            raise OSError("simulated power loss")
+        return unlink(path, *args, **kwargs)
+
+    parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(tailscale.os, "unlink", interrupt_unlink)
+        with pytest.raises(OSError, match="power loss"):
+            tailscale._recover_managed_upgrade(parent_fd, run=runner)
+        monkeypatch.setattr(tailscale.os, "unlink", unlink)
+        tailscale._recover_managed_upgrade(parent_fd, run=runner)
+    finally:
+        os.close(parent_fd)
+
+    assert (root / "tailscale").read_bytes() == b"new"
+    assert not backup.exists() and not staging.exists() and not journal_path.exists()
+    assert (runner.enabled, runner.running) == (True, True)
+
+
+def state_copy_paths(monkeypatch, tmp_path: Path) -> tuple[Path, Path]:
+    tmp_path.chmod(0o700)
+    root, _service = managed_paths(monkeypatch, tmp_path)
+    state = root / "state"
+    state.mkdir(parents=True, mode=0o700)
+    root.chmod(0o755)
+    state.chmod(0o700)
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    return state, staging / "state"
+
+
+def test_managed_state_copy_is_bounded_fd_relative_and_preserves_modes(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    (state / "nested").mkdir(mode=0o700)
+    (state / "nested/value").write_bytes(b"session")
+    (state / "nested/value").chmod(0o600)
+
+    tailscale._copy_managed_state(destination)
+
+    assert (destination / "nested/value").read_bytes() == b"session"
+    assert destination.stat().st_mode & 0o777 == 0o700
+    assert (destination / "nested/value").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("limit", ["depth", "entries", "file", "total", "capacity"])
+def test_managed_state_copy_enforces_every_resource_limit(monkeypatch, tmp_path: Path, limit: str) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    if limit == "depth":
+        monkeypatch.setattr(tailscale, "MAX_STATE_DEPTH", 1)
+        (state / "one").mkdir(mode=0o700)
+        (state / "one/two").write_bytes(b"x")
+        (state / "one/two").chmod(0o600)
+    elif limit == "entries":
+        monkeypatch.setattr(tailscale, "MAX_STATE_ENTRIES", 1)
+        for name in ("one", "two"):
+            (state / name).write_bytes(b"x")
+            (state / name).chmod(0o600)
+    elif limit == "file":
+        monkeypatch.setattr(tailscale, "MAX_STATE_FILE", 1)
+        (state / "large").write_bytes(b"xx")
+        (state / "large").chmod(0o600)
+    elif limit == "total":
+        monkeypatch.setattr(tailscale, "MAX_STATE_TOTAL", 3)
+        for name in ("one", "two"):
+            (state / name).write_bytes(b"xx")
+            (state / name).chmod(0o600)
+    else:
+        (state / "value").write_bytes(b"x")
+        (state / "value").chmod(0o600)
+        monkeypatch.setattr(tailscale, "_available_capacity", lambda _path: 0)
+
+    with pytest.raises(RuntimeError):
+        tailscale._copy_managed_state(destination)
+
+
+def test_managed_state_copy_rejects_sparse_oversize_and_hard_links(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    sparse = state / "sparse"
+    sparse.touch(mode=0o600)
+    os.truncate(sparse, tailscale.MAX_STATE_FILE + 1)
+    with pytest.raises(RuntimeError, match="too large"):
+        tailscale._copy_managed_state(destination)
+
+    sparse.unlink()
+    original = state / "original"
+    original.write_bytes(b"x")
+    original.chmod(0o600)
+    os.link(original, state / "linked")
+    with pytest.raises(RuntimeError, match="hard link"):
+        tailscale._copy_managed_state(destination)
+
+
+@pytest.mark.parametrize("entry_type", ["symlink", "fifo", "socket"])
+def test_managed_state_copy_rejects_unsupported_entry_types(monkeypatch, tmp_path: Path, entry_type: str) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    entry = state / "unsupported"
+    connection = None
+    if entry_type == "symlink":
+        entry.symlink_to("missing")
+    elif entry_type == "fifo":
+        os.mkfifo(entry, 0o600)
+    else:
+        connection = socket.socket(socket.AF_UNIX)
+        connection.bind(str(entry))
+    try:
+        with pytest.raises((RuntimeError, PermissionError)):
+            tailscale._copy_managed_state(destination)
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def test_managed_state_copy_rejects_symlinked_state_root(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    state.rmdir()
+    state.symlink_to(tmp_path / "missing")
+
+    with pytest.raises(RuntimeError, match="Unsafe managed Tailscale state"):
+        tailscale._copy_managed_state(destination)
+
+
+def test_managed_state_copy_detects_source_change_during_copy(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    source = state / "value"
+    source.write_bytes(b"before")
+    source.chmod(0o600)
+    write = tailscale._write_all
+    changed = False
+
+    def mutate(fd, data):
+        nonlocal changed
+        write(fd, data)
+        if not changed:
+            changed = True
+            source.write_bytes(b"after!")
+            source.chmod(0o600)
+
+    monkeypatch.setattr(tailscale, "_write_all", mutate)
+    with pytest.raises(RuntimeError, match="changed during copy"):
+        tailscale._copy_managed_state(destination)
+
+
+def test_managed_state_copy_detects_state_root_replacement(monkeypatch, tmp_path: Path) -> None:
+    state, destination = state_copy_paths(monkeypatch, tmp_path)
+    (state / "value").write_bytes(b"before")
+    (state / "value").chmod(0o600)
+    copy_tree = tailscale._copy_state_tree
+
+    def replace_root(*args, **kwargs):
+        copy_tree(*args, **kwargs)
+        state.rename(state.with_name("old-state"))
+        state.mkdir(mode=0o700)
+
+    monkeypatch.setattr(tailscale, "_copy_state_tree", replace_root)
+    with pytest.raises(RuntimeError, match="changed during copy"):
+        tailscale._copy_managed_state(destination)

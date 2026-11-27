@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
+import subprocess
 import tomllib
 import zipfile
 
 import pytest
 
+import scripts.build_release as release_builder
 from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
@@ -17,7 +19,7 @@ def test_project_and_runtime_versions_match_release() -> None:
     assert __version__ == "0.1.8"
 
 
-def release_source(tmp_path: Path) -> Path:
+def release_source(tmp_path: Path, *, git: bool = True) -> Path:
     source = tmp_path / "source"
     (source / "deploy").mkdir(parents=True)
     (source / "assets").mkdir()
@@ -47,6 +49,13 @@ def release_source(tmp_path: Path) -> Path:
         'PINNED_VERSION = "1.2.3"\n'
         f'PINNED_SHA256 = {{"amd64": {"a" * 64!r}, "arm64": {"b" * 64!r}, "arm": {"c" * 64!r}}}\n'
     )
+    if git:
+        (source / ".gitignore").write_text("__pycache__/\n*.pyc\n")
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.name", "Tests"], check=True)
+        subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(source), "commit", "-qm", "fixture"], check=True)
     return source
 
 
@@ -100,6 +109,42 @@ def test_release_builder_rejects_package_symlink(tmp_path: Path) -> None:
     (source / "src/control_freak/link.py").symlink_to(source / "src/control_freak/app.py")
 
     with pytest.raises(RuntimeError, match="unexpected"):
+        build_release(source, tmp_path / "output", "1.2.3", "stable", ["43"], 1, "Notes")
+
+
+def test_release_builder_rejects_non_git_and_dirty_sources(tmp_path: Path) -> None:
+    non_git = release_source(tmp_path / "plain", git=False)
+    with pytest.raises(RuntimeError, match="clean final Git tree"):
+        build_release(non_git, tmp_path / "plain-output", "1.2.3", "stable", ["43"], 1, "Notes")
+
+    dirty = release_source(tmp_path / "dirty")
+    (dirty / "src/control_freak/app.py").write_text("dirty = True\n")
+    with pytest.raises(RuntimeError, match="clean final Git tree"):
+        build_release(dirty, tmp_path / "dirty-output", "1.2.3", "stable", ["43"], 1, "Notes")
+
+
+def test_release_builder_rejects_index_tree_and_submodule_anomalies(tmp_path: Path) -> None:
+    indexed = release_source(tmp_path / "indexed")
+    (indexed / "src/control_freak/app.py").write_text("indexed = True\n")
+    subprocess.run(["git", "-C", str(indexed), "add", "src/control_freak/app.py"], check=True)
+    with pytest.raises(RuntimeError, match="clean final Git tree"):
+        build_release(indexed, tmp_path / "indexed-output", "1.2.3", "stable", ["43"], 1, "Notes")
+
+    submodule = release_source(tmp_path / "submodule")
+    (submodule / ".gitmodules").write_text('[submodule "nested"]\n\tpath = nested\n\turl = ../nested.git\n')
+    subprocess.run(["git", "-C", str(submodule), "add", ".gitmodules"], check=True)
+    commit = subprocess.run(["git", "-C", str(submodule), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "-C", str(submodule), "update-index", "--add", "--cacheinfo", f"160000,{commit},nested"], check=True)
+    subprocess.run(["git", "-C", str(submodule), "commit", "-qm", "submodule metadata"], check=True)
+    with pytest.raises(RuntimeError, match="without submodules"):
+        build_release(submodule, tmp_path / "submodule-output", "1.2.3", "stable", ["43"], 1, "Notes")
+
+
+def test_release_builder_rejects_bytes_inconsistent_with_resolved_tree(tmp_path: Path, monkeypatch) -> None:
+    source = release_source(tmp_path)
+    monkeypatch.setattr(release_builder, "_tree_blob", lambda *_args: b"not the committed content")
+
+    with pytest.raises(RuntimeError, match="does not match the resolved Git tree"):
         build_release(source, tmp_path / "output", "1.2.3", "stable", ["43"], 1, "Notes")
 
 

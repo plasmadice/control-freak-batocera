@@ -3020,6 +3020,10 @@ def _recover_purge_locked(root: Path, state_fd: int, services_fd: int | None) ->
                 os.rename(name, name, src_dir_fd=state_fd, dst_dir_fd=quarantine_fd)
             except FileNotFoundError:
                 pass
+        # Both sides of the cross-directory renames must be durable before
+        # the journal permits service mutation or deletion.
+        os.fsync(quarantine_fd)
+        os.fsync(state_fd)
         journal = _purge_journal(state_fd, journal, "service")
         if journal["service"]:
             service = _valid_tailscale_service(services_fd)
