@@ -3398,26 +3398,184 @@ def test_uninstall_intent_refuses_replacement_active_app(
     assert application.stat().st_ino != original_info.st_ino
 
 
-def test_update_rejects_changed_registration_image_before_mutation(
+@pytest.mark.parametrize("local_registration", [False, True])
+def test_authenticated_update_replaces_managed_registration_image(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch, local_registration: bool,
+) -> None:
+    if local_registration:
+        monkeypatch.setattr(
+            installer,
+            "_exchange_paths_at",
+            lambda *_args: (_ for _ in ()).throw(OSError(errno.EINVAL, "unsupported")),
+        )
+    private = resign_source(source_root)
+    predecessor = copied_source(tmp_path / "0.1.8", source_root)
+    (predecessor / "assets/control-freak-image.png").write_bytes(b"authenticated 0.1.8 predecessor image")
+    resign_source(predecessor, private)
+    install(tmp_path, predecessor, "0.1.8", "stable")
+    application = app(tmp_path)
+    old_image = tmp_path / installer.LIBRARY_REL / "images/control-freak.png"
+    old_hash = installer.checksum(old_image)
+
+    install(tmp_path, source_root, "0.1.9", "stable")
+
+    expected = installer.checksum(source_root / "assets/control-freak-image.png")
+    manifest = json.loads((application / installer.ROOT_MANIFEST).read_text())
+    assert old_hash != expected
+    assert expected == "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
+    assert installer.checksum(old_image) == expected
+    assert installer.checksum(application / "image.png") == expected
+    assert manifest["registration"]["image"]["sha256"] == expected
+    assert manifest["static"]["image.png"] == expected
+    assert manifest["releases"] == ["0.1.8", "0.1.9"]
+    assert manifest["registration_strategy"] == ("local" if local_registration else "native")
+    assert current(tmp_path)["release_id"] == "0.1.9"
+    assert install(tmp_path, source_root, "0.1.9", "stable") == ["already installed 0.1.9"]
+    uninstall(tmp_path)
+    assert not old_image.exists()
+
+
+def test_changed_registration_image_rejects_live_drift_before_publish(
     tmp_path: Path, source_root: Path
 ) -> None:
     private = resign_source(source_root)
     install(tmp_path, source_root, "one", "stable")
     application = app(tmp_path)
     before_manifest = (application / installer.ROOT_MANIFEST).read_bytes()
-    before_current = (application / installer.CURRENT).read_bytes()
-    before_releases = sorted(path.name for path in (application / "releases").iterdir())
+    image = tmp_path / installer.LIBRARY_REL / "images/control-freak.png"
+    image.write_bytes(b"unmanaged drift")
     source = copied_source(tmp_path / "changed-image", source_root)
     (source / "assets/control-freak-image.png").write_bytes(b"new signed registration image")
     resign_source(source, private)
 
-    with pytest.raises(RuntimeError, match="registration image"):
+    with pytest.raises(RuntimeError, match="Modified registration file: image"):
         install(tmp_path, source, "two", "stable")
 
     assert (application / installer.ROOT_MANIFEST).read_bytes() == before_manifest
-    assert (application / installer.CURRENT).read_bytes() == before_current
-    assert sorted(path.name for path in (application / "releases").iterdir()) == before_releases
-    installer._load_install(application, allow_missing_service=True)
+    assert not (application / "releases/two").exists()
+    assert current(tmp_path)["release_id"] == "one"
+
+
+def test_changed_registration_image_rejects_manifest_and_payload_forgery(
+    tmp_path: Path, source_root: Path
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    application = app(tmp_path)
+    forged = b"locally forged image"
+    forged_hash = hashlib.sha256(forged).hexdigest()
+    (tmp_path / installer.LIBRARY_REL / "images/control-freak.png").write_bytes(forged)
+    (application / "image.png").write_bytes(forged)
+    manifest_path = application / installer.ROOT_MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    manifest["registration"]["image"]["sha256"] = forged_hash
+    manifest["static"]["image.png"] = forged_hash
+    manifest_path.write_bytes(installer._json_bytes(manifest))
+    source = copied_source(tmp_path / "changed-image", source_root)
+    (source / "assets/control-freak-image.png").write_bytes(b"new signed registration image")
+    resign_source(source, private)
+
+    with pytest.raises(RuntimeError, match="not associated with authenticated state"):
+        install(tmp_path, source, "two", "stable")
+
+    assert not (application / installer.LIFECYCLE_JOURNAL).exists()
+    assert not (application / "releases/two").exists()
+    assert current(tmp_path)["release_id"] == "one"
+
+
+def test_changed_registration_image_requires_valid_predecessor_signature(
+    tmp_path: Path, source_root: Path
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    application = app(tmp_path)
+    signature = application / "releases/one" / installer.TRUST_SIGNATURE
+    signature.chmod(0o600)
+    signature.write_bytes(b"invalid predecessor signature")
+    signature.chmod(0o444)
+    source = copied_source(tmp_path / "changed-image", source_root)
+    (source / "assets/control-freak-image.png").write_bytes(b"new signed registration image")
+    resign_source(source, private)
+
+    with pytest.raises(RuntimeError, match="not associated with authenticated state"):
+        install(tmp_path, source, "two", "stable")
+
+    assert not (application / installer.LIFECYCLE_JOURNAL).exists()
+    assert not (application / "releases/two").exists()
+    assert current(tmp_path)["release_id"] == "one"
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_changed_registration_image_recovers_each_atomic_write_boundary(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch, after_write: bool,
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    source = copied_source(tmp_path / "changed-image", source_root)
+    replacement = b"new signed registration image"
+    (source / "assets/control-freak-image.png").write_bytes(replacement)
+    resign_source(source, private)
+    real_atomic_write = installer._atomic_write_at
+
+    def interrupt(directory_fd: int, name: str, data: bytes, mode: int) -> None:
+        if name == "control-freak.png":
+            if after_write:
+                real_atomic_write(directory_fd, name, data, mode)
+            raise KeyboardInterrupt("registration image boundary")
+        real_atomic_write(directory_fd, name, data, mode)
+
+    monkeypatch.setattr(installer, "_atomic_write_at", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="registration image boundary"):
+        install(tmp_path, source, "two", "stable")
+    application = app(tmp_path)
+    assert (application / installer.LIFECYCLE_JOURNAL).is_file()
+    assert current(tmp_path)["release_id"] == "one"
+
+    monkeypatch.setattr(installer, "_atomic_write_at", real_atomic_write)
+    install(tmp_path, source, "two", "stable")
+    expected = hashlib.sha256(replacement).hexdigest()
+    assert installer.checksum(tmp_path / installer.LIBRARY_REL / "images/control-freak.png") == expected
+    assert current(tmp_path)["release_id"] == "two"
+    assert not (application / installer.LIFECYCLE_JOURNAL).exists()
+
+
+def test_changed_registration_image_rejects_path_substitution_during_update(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    image = tmp_path / installer.LIBRARY_REL / "images/control-freak.png"
+    original = image.read_bytes()
+    source = copied_source(tmp_path / "changed-image", source_root)
+    (source / "assets/control-freak-image.png").write_bytes(b"new signed registration image")
+    resign_source(source, private)
+    real_stat = installer.os.stat
+    substituted = False
+
+    def substitute(name, *args, dir_fd=None, **kwargs):
+        nonlocal substituted
+        if name == "control-freak.png" and dir_fd is not None and not substituted:
+            substituted = True
+            installer.os.unlink(name, dir_fd=dir_fd)
+            fd = installer.os.open(name, installer.os.O_WRONLY | installer.os.O_CREAT | installer.os.O_EXCL, 0o644, dir_fd=dir_fd)
+            try:
+                installer.os.write(fd, b"substituted")
+            finally:
+                installer.os.close(fd)
+        return real_stat(name, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(installer.os, "stat", substitute)
+    with pytest.raises(RuntimeError, match="changed during update"):
+        install(tmp_path, source, "two", "stable")
+    assert (app(tmp_path) / installer.LIFECYCLE_JOURNAL).is_file()
+    assert current(tmp_path)["release_id"] == "one"
+
+    monkeypatch.setattr(installer.os, "stat", real_stat)
+    image.write_bytes(original)
+    image.chmod(0o644)
+    install(tmp_path, source, "two", "stable")
+    assert current(tmp_path)["release_id"] == "two"
+    assert not (app(tmp_path) / installer.LIFECYCLE_JOURNAL).exists()
 
 
 def test_runtime_dependencies_reject_unsupported_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

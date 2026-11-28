@@ -648,6 +648,113 @@ def _validate_release(release: Path, release_id: str) -> dict:
     return manifest
 
 
+def _read_release_metadata(release: Path, name: str, limit: int) -> bytes:
+    directory_fd = _open_dir(release)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
+        try:
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_uid != os.geteuid()
+                or before.st_mode & 0o777 != 0o444
+                or before.st_size > limit
+            ):
+                raise RuntimeError("Invalid installed release trust metadata")
+            data = bytearray()
+            while len(data) <= limit:
+                chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            after = os.fstat(fd)
+            if (
+                len(data) > limit
+                or len(data) != after.st_size
+                or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            ):
+                raise RuntimeError("Installed release trust metadata changed while reading")
+            return bytes(data)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise RuntimeError("Cannot read installed release trust metadata") from exc
+    finally:
+        os.close(directory_fd)
+
+
+def _valid_release_trust_signature(statement: bytes, signature: bytes) -> bool:
+    key_fd = os.memfd_create("control-freak-installer-key")
+    signature_fd = os.memfd_create("control-freak-installed-signature")
+    try:
+        for fd, data in ((key_fd, RELEASE_PUBLIC_KEY), (signature_fd, signature)):
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short trust metadata write")
+                view = view[written:]
+            os.lseek(fd, 0, os.SEEK_SET)
+        result = subprocess.run(
+            [
+                "/usr/bin/openssl", "dgst", "-sha256", "-verify", f"/proc/self/fd/{key_fd}",
+                "-signature", f"/proc/self/fd/{signature_fd}",
+            ],
+            input=statement,
+            pass_fds=(key_fd, signature_fd),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return result.returncode == 0
+    finally:
+        os.close(signature_fd)
+        os.close(key_fd)
+
+
+def _validate_authenticated_registration_image(app: Path, manifest: dict) -> None:
+    image_hash = manifest["registration"]["image"]["sha256"]
+    if manifest["static"].get("image.png") != image_hash:
+        raise RuntimeError("Installed registration image is not associated with authenticated state")
+    for release_id in manifest["releases"]:
+        release = app / "releases" / release_id
+        try:
+            release_manifest = _load_json_file(release / RELEASE_MANIFEST, "release manifest")
+            statement = _read_release_metadata(release, TRUST_STATEMENT, 1024 * 1024)
+            signature = _read_release_metadata(release, TRUST_SIGNATURE, 4096)
+            trust = json.loads(statement)
+            source = trust.get("source") if isinstance(trust, dict) else None
+            if (
+                not isinstance(trust, dict)
+                or set(trust) != {"version", "files", "service", "source"}
+                or trust.get("version") != 2
+                or trust.get("files") != release_manifest.get("files")
+                or not isinstance(source, list)
+                or any(
+                    not isinstance(item, dict)
+                    or set(item) != {"path", "sha256", "mode"}
+                    or type(item.get("path")) is not str
+                    or type(item.get("sha256")) is not str
+                    or not SHA256.fullmatch(item["sha256"])
+                    or type(item.get("mode")) is not int
+                    for item in source
+                )
+                or statement != _json_bytes(trust)
+            ):
+                continue
+            records = {item["path"]: (item["sha256"], item["mode"]) for item in source}
+            if (
+                len(records) == len(source)
+                and records.get("assets/control-freak-image.png") == (image_hash, 0o644)
+                and _valid_release_trust_signature(statement, signature)
+            ):
+                return
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            continue
+    raise RuntimeError("Installed registration image is not associated with authenticated state")
+
+
 def _source_manifest(source: Path, release_id: str, parent: Path) -> tuple[Path, dict]:
     staging = Path(tempfile.mkdtemp(prefix=".release-source-", dir=parent))
     return staging, _release_source(source, staging, release_id)
@@ -818,10 +925,10 @@ def _preflight_registration(root: Path, data: dict[str, bytes]) -> list[str]:
     return missing
 
 
-def _gamelist_is_owned(path: Path) -> bool:
+def _gamelist_data_is_owned(data: bytes) -> bool:
     try:
-        root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError):
+        root = ET.fromstring(data)
+    except ET.ParseError:
         return False
     if root.tag != "gameList" or root.attrib or (root.text or "").strip() or (root.tail or "").strip() or len(root) != 1:
         return False
@@ -840,38 +947,33 @@ def _gamelist_is_owned(path: Path) -> bool:
     return all(values.get(tag) == value for tag, value in expected.items()) and set(values) <= set(expected) | mutable
 
 
+def _gamelist_is_owned(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            data, _ = _read_fd(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    return _gamelist_data_is_owned(data)
+
+
 def _validate_registration(root: Path, registration: dict, expected: dict[str, bytes] | None = None, *, allow_absent: bool = False) -> None:
     for name, path in _registration_paths(root, "native" if "launcher" in registration else "local").items():
-        if name == "launcher":
-            try:
-                directory_fd = _open_native_launcher_dir(root)
-                try:
-                    data, info = _read_at(directory_fd, path.name)
-                finally:
-                    os.close(directory_fd)
-                matches = (
-                    info.st_uid == os.geteuid()
-                    and info.st_mode & 0o777 == registration[name]["mode"]
-                    and hashlib.sha256(data).hexdigest() == registration[name]["sha256"]
-                )
-            except FileNotFoundError:
-                if allow_absent:
-                    continue
-                matches = False
-            except OSError:
-                matches = False
-            if not matches:
-                raise RuntimeError(f"Modified registration file: {name}")
-            if expected is not None and registration[name]["sha256"] != hashlib.sha256(expected[name]).hexdigest():
-                raise RuntimeError(f"Lifecycle protocol mismatch: {name}")
-            continue
         try:
-            info = path.lstat()
+            directory_fd = _open_native_launcher_dir(root) if name == "launcher" else _open_dir(path.parent)
+            try:
+                data, info = _read_at(directory_fd, path.name)
+            finally:
+                os.close(directory_fd)
             matches = (
-                stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.geteuid()
+                info.st_uid == os.geteuid()
                 and info.st_mode & 0o777 == registration[name]["mode"]
-                and (checksum(path) == registration[name]["sha256"] or name == "gamelist" and _gamelist_is_owned(path))
+                and (
+                    hashlib.sha256(data).hexdigest() == registration[name]["sha256"]
+                    or name == "gamelist" and _gamelist_data_is_owned(data)
+                )
             )
         except FileNotFoundError:
             if allow_absent:
@@ -898,8 +1000,6 @@ def _ensure_registration(root: Path, source: Path, strategy: str) -> dict:
         if manifest.get("version") in {6, 7, 8, 9} and isinstance(manifest.get("registration"), dict):
             previous = manifest["registration"]
             _validate_registration(root, previous)
-            if previous["image"]["sha256"] != hashlib.sha256(data["image"]).hexdigest():
-                raise RuntimeError("Signed registration image differs from installed registration image")
             if set(previous) == set(desired):
                 return desired
     paths = _registration_paths(root, strategy)
@@ -937,26 +1037,25 @@ def _update_registration(root: Path, before: dict, after: dict, data: dict[str, 
     for name, path in _registration_paths(root, "native" if "launcher" in after else "local").items():
         if after[name]["sha256"] != hashlib.sha256(data[name]).hexdigest():
             raise RuntimeError(f"Lifecycle protocol mismatch: {name}")
-        if name == "launcher":
-            directory_fd = _open_native_launcher_dir(root)
-            try:
-                current, info = _read_at(directory_fd, path.name)
-            finally:
-                os.close(directory_fd)
-            digest = hashlib.sha256(current).hexdigest()
-        else:
-            info = path.lstat()
-            digest = checksum(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != after[name]["mode"]:
-            raise RuntimeError(f"Modified registration file: {name}")
-        if digest == after[name]["sha256"]:
-            continue
-        if name == "gamelist" and before[name]["sha256"] == after[name]["sha256"] and _gamelist_is_owned(path):
-            continue
-        if digest not in {before[name]["sha256"], after[name]["sha256"]}:
-            raise RuntimeError(f"Modified registration file: {name}")
         directory_fd = _open_native_launcher_dir(root) if name == "launcher" else _open_dir(path.parent)
         try:
+            current, info = _read_at(directory_fd, path.name)
+            digest = hashlib.sha256(current).hexdigest()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o777 != after[name]["mode"]:
+                raise RuntimeError(f"Modified registration file: {name}")
+            if digest == after[name]["sha256"]:
+                continue
+            if name == "gamelist" and before[name]["sha256"] == after[name]["sha256"] and _gamelist_data_is_owned(current):
+                continue
+            if digest != before[name]["sha256"]:
+                raise RuntimeError(f"Modified registration file: {name}")
+            live = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(live.st_mode)
+                or (live.st_dev, live.st_ino, live.st_size, live.st_mtime_ns, live.st_ctime_ns)
+                != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            ):
+                raise RuntimeError(f"Registration file changed during update: {name}")
             _atomic_write_at(directory_fd, path.name, data[name], after[name]["mode"])
         finally:
             os.close(directory_fd)
@@ -2364,6 +2463,11 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                     os.close(app_fd)
         _recover_activation(root, app)
         _recover_lifecycle(app, services_fd)
+        authenticated_manifest, _ = _load_install(app, allow_missing_service=True)
+        candidate_image_hash = hashlib.sha256(_registration_bytes(root, snapshot, strategy)["image"]).hexdigest()
+        previous_registration = authenticated_manifest.get("registration")
+        if isinstance(previous_registration, dict) and previous_registration["image"]["sha256"] != candidate_image_hash:
+            _validate_authenticated_registration_image(app, authenticated_manifest)
         registration = _ensure_registration(root, snapshot, strategy)
         manifest, current = _load_install(app, allow_missing_service=True)
         assert staging is not None
