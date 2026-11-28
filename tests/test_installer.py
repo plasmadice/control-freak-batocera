@@ -2242,6 +2242,110 @@ def test_stale_registration_recovery_refuses_shared_gamelist_transaction_artifac
     assert gamelist.read_bytes() == before
 
 
+def _post_uninstall_stale_registration(tmp_path: Path, source_root: Path) -> tuple[Path, bytes]:
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    duplicate = _stale_es_duplicate(gamelist.read_bytes())
+    uninstall(tmp_path, purge=True)
+    gamelist.write_bytes(duplicate)
+    return gamelist, duplicate
+
+
+@pytest.mark.parametrize("relative", [installer.SERVICES_REL, installer.OVERLAY_REL.parent])
+@pytest.mark.parametrize("replacement", ["symlink", "file"])
+def test_stale_registration_recovery_refuses_unverifiable_managed_ancestor(
+    tmp_path: Path, source_root: Path, relative: Path, replacement: str,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    boundary = tmp_path / relative
+    boundary.rmdir()
+    if replacement == "symlink":
+        foreign = tmp_path / f"foreign-{relative.name}"
+        foreign.mkdir()
+        boundary.symlink_to(foreign, target_is_directory=True)
+    else:
+        boundary.write_text("not a directory")
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "file"])
+def test_stale_registration_predicate_refuses_library_and_state_ancestor_replacement(
+    tmp_path: Path, source_root: Path, replacement: str,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    state = tmp_path / installer.APP_PARENT_REL
+    entries = list(state.iterdir())
+    assert [entry.name for entry in entries] == [installer.LOCK_FILE]
+    entries[0].unlink()
+    state.rmdir()
+    if replacement == "symlink":
+        foreign = tmp_path / "foreign-state"
+        foreign.mkdir()
+        state.symlink_to(foreign, target_is_directory=True)
+    else:
+        state.write_text("not a directory")
+
+    assert installer._uninstalled_registration_targets_absent(tmp_path) is False
+    with pytest.raises(OSError):
+        installer.recover_stale_registration(tmp_path)
+    assert gamelist.read_bytes() == before
+
+
+def test_stale_registration_recovery_accepts_only_genuinely_missing_ancestors(
+    tmp_path: Path, source_root: Path,
+) -> None:
+    gamelist, _before = _post_uninstall_stale_registration(tmp_path, source_root)
+    (tmp_path / installer.SERVICES_REL).rmdir()
+    (tmp_path / installer.OVERLAY_REL.parent).rmdir()
+
+    assert installer.recover_stale_registration(tmp_path) == [
+        "remove exact stale Control Freak Pygame registration duplicates"
+    ]
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert not any(
+        game.findtext("path") in {installer.PYGAME_GAME_PATH, installer.STALE_APP_GAME_PATH}
+        for game in ET.parse(gamelist).getroot().findall("game")
+    )
+
+
+@pytest.mark.parametrize("relative", [installer.SERVICES_REL, installer.OVERLAY_REL.parent])
+def test_stale_registration_recovery_refuses_unsafe_managed_ancestor_mode(
+    tmp_path: Path, source_root: Path, relative: Path,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    boundary = tmp_path / relative
+    boundary.chmod(0o777)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+def test_stale_registration_recovery_refuses_changed_ancestor_identity(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    real_stat = installer.os.stat
+    changed = False
+
+    def changed_stat(path, *args, **kwargs):
+        nonlocal changed
+        result = real_stat(path, *args, **kwargs)
+        if not changed and path == "system" and kwargs.get("dir_fd") is not None:
+            changed = True
+            fields = list(result)
+            fields[1] += 1
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(installer.os, "stat", changed_stat)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert changed is True
+    assert gamelist.read_bytes() == before
+
+
 def test_emulationstation_refresh_proves_cached_process_exited_and_rejects_failure(tmp_path: Path) -> None:
     commands = []
     process_root = tmp_path / "proc"

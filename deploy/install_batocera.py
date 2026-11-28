@@ -1414,19 +1414,49 @@ def stale_registration_bytes(data: bytes) -> bytes:
     return prefix + ET.tostring(root, encoding="utf-8") + suffix
 
 
-def _entry_absent(root: Path, relative: Path) -> bool:
-    """Prove an entry absent without following any component or final symlink."""
+def _open_owned_relative_dir(root_fd: int, relative: Path) -> int:
+    """Open an owned, non-writable directory ancestry beneath a held root fd."""
+    fd = os.dup(root_fd)
     try:
-        parent_fd = _open_dir(root / relative.parent)
-    except (FileNotFoundError, NotADirectoryError):
+        for part in relative.parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                raise RuntimeError("Refusing unsafe recovery ancestry")
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                info = os.fstat(child)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise RuntimeError("Refusing unsafe recovery ancestry")
+                current = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("Recovery ancestry changed during validation")
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _entry_absent(root_fd: int, relative: Path) -> bool:
+    """Prove an entry absent beneath a stable root without following symlinks."""
+    try:
+        parent_fd = _open_owned_relative_dir(root_fd, relative.parent)
+    except FileNotFoundError:
         return True
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     try:
         try:
             os.stat(relative.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             return True
+        except OSError:
+            return False
         return False
     finally:
         os.close(parent_fd)
@@ -1435,77 +1465,103 @@ def _entry_absent(root: Path, relative: Path) -> bool:
 def _uninstalled_registration_targets_absent(root: Path) -> bool:
     # Recovery is intentionally stricter than uninstall detection: every managed
     # publication surface and every crash artifact must be provably absent.
-    targets = (
-        APP_REL,
-        LEGACY_APP_REL,
-        SERVICES_REL / SERVICE_NAME,
-        SERVICES_REL / TAILSCALE_SERVICE_NAME,
-        NATIVE_LAUNCHER_REL.parent,
-        OVERLAY_REL,
-        LIBRARY_REL,
-    )
-    if not all(_entry_absent(root, target) for target in targets):
-        return False
-
     try:
-        state_fd = _open_dir(root / APP_PARENT_REL)
-    except OSError:
-        return False
-    try:
-        incomplete_names = {
-            "app",
-            "releases",
-            ROOT_MANIFEST,
-            CURRENT,
-            LIFECYCLE_JOURNAL,
-            ACTIVATION_JOURNAL,
-            INSTALL_ACTIVATION,
-            UNINSTALL_INTENT,
-            UNINSTALL_JOURNAL,
-            PURGE_JOURNAL,
-            RUNTIME_LOCKOUT,
-            "web.pid",
-        }
-        if any(
-            name in incomplete_names
-            or QUARANTINE.fullmatch(name)
-            or PURGE_QUARANTINE.fullmatch(name)
-            or INSTALL_STAGING.fullmatch(name)
-            or ATOMIC_TEMP.fullmatch(name)
-            for name in os.listdir(state_fd)
-        ):
-            return False
-    finally:
-        os.close(state_fd)
-
-    try:
-        services_fd = _open_dir(root / SERVICES_REL)
-    except (FileNotFoundError, NotADirectoryError):
-        services_fd = None
-    except OSError:
-        return False
-    if services_fd is not None:
-        try:
-            if any(
-                name in {SERVICE_NAME, TAILSCALE_SERVICE_NAME}
-                or name.startswith(f".{SERVICE_NAME}.tmp-")
-                or name.startswith(f".{TAILSCALE_SERVICE_NAME}.")
-                for name in os.listdir(services_fd)
-            ):
-                return False
-        finally:
-            os.close(services_fd)
-
-    try:
-        pygame_fd = _open_shared_pygame_dir(root / LEGACY_APP_PARENT_REL)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+        root_fd = _open_owned_dir(root)
     except (OSError, RuntimeError):
         return False
     try:
-        return not any(PYGAME_PARTIAL.fullmatch(name) for name in os.listdir(pygame_fd))
+        root_info = os.fstat(root_fd)
+        try:
+            current_root = os.stat(root, follow_symlinks=False)
+        except OSError:
+            return False
+        if (current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            return False
+        targets = (
+            APP_REL,
+            LEGACY_APP_REL,
+            SERVICES_REL / SERVICE_NAME,
+            SERVICES_REL / TAILSCALE_SERVICE_NAME,
+            NATIVE_LAUNCHER_REL.parent,
+            OVERLAY_REL,
+            LIBRARY_REL,
+        )
+        if not all(_entry_absent(root_fd, target) for target in targets):
+            return False
+
+        try:
+            state_fd = _open_owned_relative_dir(root_fd, APP_PARENT_REL)
+        except (OSError, RuntimeError):
+            return False
+        try:
+            incomplete_names = {
+                "app",
+                "releases",
+                ROOT_MANIFEST,
+                CURRENT,
+                LIFECYCLE_JOURNAL,
+                ACTIVATION_JOURNAL,
+                INSTALL_ACTIVATION,
+                UNINSTALL_INTENT,
+                UNINSTALL_JOURNAL,
+                PURGE_JOURNAL,
+                RUNTIME_LOCKOUT,
+                "web.pid",
+            }
+            if any(
+                name in incomplete_names
+                or QUARANTINE.fullmatch(name)
+                or PURGE_QUARANTINE.fullmatch(name)
+                or INSTALL_STAGING.fullmatch(name)
+                or ATOMIC_TEMP.fullmatch(name)
+                for name in os.listdir(state_fd)
+            ):
+                return False
+        except OSError:
+            return False
+        finally:
+            os.close(state_fd)
+
+        try:
+            services_fd = _open_owned_relative_dir(root_fd, SERVICES_REL)
+        except FileNotFoundError:
+            services_fd = None
+        except (OSError, RuntimeError):
+            return False
+        if services_fd is not None:
+            try:
+                if any(
+                    name in {SERVICE_NAME, TAILSCALE_SERVICE_NAME}
+                    or name.startswith(f".{SERVICE_NAME}.tmp-")
+                    or name.startswith(f".{TAILSCALE_SERVICE_NAME}.")
+                    for name in os.listdir(services_fd)
+                ):
+                    return False
+            except OSError:
+                return False
+            finally:
+                os.close(services_fd)
+
+        try:
+            pygame_fd = _open_owned_relative_dir(root_fd, LEGACY_APP_PARENT_REL)
+        except (OSError, RuntimeError):
+            return False
+        try:
+            try:
+                valid = not any(PYGAME_PARTIAL.fullmatch(name) for name in os.listdir(pygame_fd))
+            except OSError:
+                return False
+        finally:
+            os.close(pygame_fd)
+        if not valid:
+            return False
+        try:
+            current_root = os.stat(root, follow_symlinks=False)
+        except OSError:
+            return False
+        return (current_root.st_dev, current_root.st_ino) == (root_info.st_dev, root_info.st_ino)
     finally:
-        os.close(pygame_fd)
+        os.close(root_fd)
 
 
 def _recover_stale_registration_locked(root: Path, *, dry_run: bool = False, strict: bool = False) -> bool:
