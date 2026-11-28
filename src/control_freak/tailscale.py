@@ -269,22 +269,26 @@ def status(*, run=subprocess.run) -> dict[str, str | bool | list[str]]:
         return base
     try:
         result = _run_cli(["status", "--json"], run=run, capture_output=True, text=True, timeout=4, check=False)
-        value = json.loads(result.stdout) if result.returncode == 0 else {}
+        decoded: object = json.loads(result.stdout) if result.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        value = {}
-    if not isinstance(value, dict):
-        value = {}
+        decoded = {}
+    value: dict[str, object] = decoded if isinstance(decoded, dict) else {}
     backend = value.get("BackendState")
-    self_node = value.get("Self") if isinstance(value.get("Self"), dict) else {}
-    addresses = self_node.get("TailscaleIPs") if isinstance(self_node.get("TailscaleIPs"), list) else []
-    tags = self_node.get("Tags") if isinstance(self_node.get("Tags"), list) else []
+    raw_self = value.get("Self")
+    self_node: dict[str, object] = raw_self if isinstance(raw_self, dict) else {}
+    raw_addresses = self_node.get("TailscaleIPs")
+    addresses = raw_addresses if isinstance(raw_addresses, list) else []
+    raw_tags = self_node.get("Tags")
+    tags = raw_tags if isinstance(raw_tags, list) else []
+    hostname = self_node.get("HostName")
+    auth_url = value.get("AuthURL")
     return {
         **base,
         "state": backend if isinstance(backend, str) and backend else "Stopped",
         "ip": next((item for item in addresses if isinstance(item, str) and ":" not in item), ""),
-        "name": self_node.get("HostName", "") if isinstance(self_node.get("HostName"), str) else "",
+        "name": hostname if isinstance(hostname, str) else "",
         "tags": [item for item in tags if isinstance(item, str)],
-        "login_url": value.get("AuthURL", "") if isinstance(value.get("AuthURL"), str) else "",
+        "login_url": auth_url if isinstance(auth_url, str) else "",
     }
 
 

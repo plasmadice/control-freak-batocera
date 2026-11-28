@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import tarfile
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -702,19 +703,31 @@ def test_managed_state_copy_rejects_unsupported_entry_types(monkeypatch, tmp_pat
     state, destination = state_copy_paths(monkeypatch, tmp_path)
     entry = state / "unsupported"
     connection = None
-    if entry_type == "symlink":
-        entry.symlink_to("missing")
-    elif entry_type == "fifo":
-        os.mkfifo(entry, 0o600)
-    else:
-        connection = socket.socket(socket.AF_UNIX)
-        connection.bind(str(entry))
+    short_root = None
     try:
+        if entry_type == "symlink":
+            entry.symlink_to("missing")
+        elif entry_type == "fifo":
+            os.mkfifo(entry, 0o600)
+        else:
+            short_root = Path(tempfile.mkdtemp(prefix="cf-ts-sock-", dir="/tmp"))
+            alias = short_root / "state"
+            alias.symlink_to(state, target_is_directory=True)
+            connection = socket.socket(socket.AF_UNIX)
+            connection.bind(str(alias / entry.name))
+            assert entry.lstat().st_dev == state.stat().st_dev
         with pytest.raises((RuntimeError, PermissionError)):
             tailscale._copy_managed_state(destination)
     finally:
         if connection is not None:
             connection.close()
+        try:
+            entry.unlink()
+        except FileNotFoundError:
+            pass
+        if short_root is not None:
+            (short_root / "state").unlink()
+            short_root.rmdir()
 
 
 def test_managed_state_copy_rejects_symlinked_state_root(monkeypatch, tmp_path: Path) -> None:

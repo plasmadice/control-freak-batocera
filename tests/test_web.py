@@ -345,7 +345,7 @@ def test_tailscale_confirmation_cache_is_bounded(monkeypatch, tmp_path: Path) ->
         values = {"csrf": web.csrf_token(token), "name": "cabinet", "tags": ""}
         for _ in range(70):
             assert post(server, "/tailscale", values, cookie)[0] == 200
-        assert len(server.RequestHandlerClass.tailscale_confirmations) <= 64
+        assert len(server.configured_handler.tailscale_confirmations) <= 64
     finally:
         server.shutdown()
         server.server_close()

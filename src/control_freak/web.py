@@ -316,7 +316,8 @@ def _page(token: str) -> bytes:
         audio = "<p>Audio policy is unavailable. Use the Batocera app to inspect it.</p>"
     try:
         tail = tailscale_status()
-        tags = ",".join(str(item) for item in tail.get("tags", []))
+        raw_tags = tail.get("tags")
+        tags = ",".join(str(item) for item in raw_tags) if isinstance(raw_tags, list) else ""
         tailscale = f'''<p>State: <strong>{escape(str(tail["state"]))}</strong></p><form method="post" action="/tailscale"><input type="hidden" name="csrf" value="{csrf_token(token)}"><label>Device name<input name="name" maxlength="63" value="{escape(str(tail.get("name") or socket.gethostname()), quote=True)}" required></label><label>Advertised tags<input name="tags" maxlength="639" value="{escape(tags, quote=True)}" placeholder="tag:arcade,tag:batocera"></label><button type="submit">Review changes</button></form><p><small>Tags are accepted only when your tailnet ACL permits them. Control Freak never stores an auth key.</small></p>'''
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
         tailscale = "<p>Tailscale status is unavailable.</p>"
@@ -573,8 +574,9 @@ class BoundedTLSServer(ThreadingHTTPServer):
     request_timeout = 5.0
     maximum_handlers = 16
 
-    def __init__(self, address, handler, context: ssl.SSLContext):
+    def __init__(self, address, handler: type[Handler], context: ssl.SSLContext):
         self.tls_context = context
+        self.configured_handler = handler
         self.handlers = BoundedSemaphore(self.maximum_handlers)
         super().__init__(address, handler)
 
