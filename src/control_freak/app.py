@@ -342,7 +342,7 @@ def run(windowed: bool = False) -> None:
                 bool(model.row("check-updates-daily").value),
             )
             before_service = bool(model.row("batocera-service").value)
-            model.dispatch(action)
+            input_transition = model.dispatch(action)
             try:
                 model.web_port = int(model.row("web-port").value)
             except ValueError:
@@ -434,6 +434,9 @@ def run(windowed: bool = False) -> None:
                     model.row("web-pin-reset").description = f"PIN reset failed safely: {exc}"
             elif requested in {"uninstall-keep", "uninstall-all"}:
                 _run_uninstall(model, requested)
+            if input_transition:
+                router.fence()
+                break
 
         if pending_update_check is not None and pending_update_check.done():
             pending_update = _finish_update_check(model, pending_update_check)

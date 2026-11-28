@@ -406,6 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         if not cookie or not state["session_hash"]:
             return ""
         now = time.time()
+        invalid_session = False
         with locked(self.state_path) as (directory_fd, name):
             current = _locked_state(directory_fd, name)
             valid = bool(
@@ -417,9 +418,12 @@ class Handler(BaseHTTPRequestHandler):
             if not valid:
                 if current["session_hash"] and (now - current["session_created"] > SESSION_ABSOLUTE_LIFETIME or now - current["session_seen"] > SESSION_IDLE_LIFETIME):
                     write_json(directory_fd, name, {**current, "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0})
-                return ""
-            if now - current["session_seen"] >= 30:
+                invalid_session = True
+            elif now - current["session_seen"] >= 30:
                 write_json(directory_fd, name, {**current, "session_seen": now})
+        if invalid_session:
+            self._cancel_uninstall_confirmations(cookie)
+            return ""
         return cookie
 
     def _new_uninstall_confirmation(self, session: str) -> str:
@@ -435,24 +439,53 @@ class Handler(BaseHTTPRequestHandler):
             type(self).uninstall_confirmations[operation] = value
         return operation
 
-    def _take_uninstall_confirmation(self, operation: str, session: str, csrf: str, stage: int) -> tuple[float, float, str, str, int, str] | None:
+    @staticmethod
+    def _valid_uninstall_confirmation(pending: tuple[float, float, str, str, int, str], session: str, csrf: str, stage: int) -> bool:
         now = time.time()
+        issued, expires, boot_id, expected_session, expected_stage, _scope = pending
+        return (
+            issued - CLOCK_TOLERANCE <= now <= expires
+            and boot_id == (_boot_identity() or "")
+            and hmac.compare_digest(expected_session, session)
+            and hmac.compare_digest(csrf_token(expected_session), csrf)
+            and expected_stage == stage
+        )
+
+    def _advance_uninstall_scope(self, operation: str, session: str, csrf: str, scope: str) -> tuple[float, float, str, str, int, str] | None:
         with self.confirmation_lock:
-            pending = type(self).uninstall_confirmations.get(operation)
+            pending = type(self).uninstall_confirmations.pop(operation, None)
             if pending is None:
                 return None
-            issued, expires, boot_id, expected_session, expected_stage, _scope = pending
-            valid = (
-                issued - CLOCK_TOLERANCE <= now <= expires
-                and boot_id == (_boot_identity() or "")
-                and hmac.compare_digest(expected_session, session)
-                and hmac.compare_digest(csrf_token(expected_session), csrf)
-                and expected_stage == stage
-            )
-            if not valid:
-                type(self).uninstall_confirmations.pop(operation, None)
+            if scope not in UNINSTALL_PHRASES or not self._valid_uninstall_confirmation(pending, session, csrf, 1):
                 return None
-            return pending
+            issued, expires, boot_id, expected_session, _stage, _old_scope = pending
+            advanced = (issued, expires, boot_id, expected_session, 2, scope)
+            type(self).uninstall_confirmations[operation] = advanced
+            return advanced
+
+    def _consume_uninstall_final(self, operation: str, session: str, csrf: str, scope: str, phrase: str) -> str | None:
+        """Atomically take and validate the one-time final capability."""
+        with self.confirmation_lock:
+            pending = type(self).uninstall_confirmations.pop(operation, None)
+            if pending is None:
+                return None
+            if (
+                not self._valid_uninstall_confirmation(pending, session, csrf, 2)
+                or not hmac.compare_digest(pending[5], scope)
+                or not hmac.compare_digest(UNINSTALL_PHRASES.get(scope, ""), phrase)
+            ):
+                return None
+            return scope
+
+    def _invalidate_uninstall_operation(self, operation: str) -> None:
+        if not operation:
+            return
+        with self.confirmation_lock:
+            type(self).uninstall_confirmations.pop(operation, None)
+
+    def _clear_uninstall_confirmations(self) -> None:
+        with self.confirmation_lock:
+            type(self).uninstall_confirmations = {}
 
     def _cancel_uninstall_confirmations(self, session: str, operation: str | None = None) -> None:
         with self.confirmation_lock:
@@ -493,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                     state = {**state, "pair_salt": "", "pair_hash": "", "pair_expires": 0, "session_salt": salt, "session_hash": _credential_hash(salt, session), "session_created": now, "session_seen": now}
                     write_json(directory_fd, name, state)
             if valid:
+                self._clear_uninstall_confirmations()
                 cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
                 self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             else:
@@ -536,18 +570,27 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(0.25)
                 self._send(HTTPStatus.UNAUTHORIZED, _login_page("That PIN was not accepted."))
                 return
+            self._clear_uninstall_confirmations()
             cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             return
-        if not session or route not in {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all", "/uninstall/start", "/uninstall/scope", "/uninstall/apply", "/uninstall/cancel"}:
+        allowed_routes = {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all", "/uninstall/start", "/uninstall/scope", "/uninstall/apply", "/uninstall/cancel"}
+        uninstall_routes = {"/uninstall/start", "/uninstall/scope", "/uninstall/apply", "/uninstall/cancel"}
+        if route not in allowed_routes:
             self._send(HTTPStatus.UNAUTHORIZED)
             return
         form = self._form(4096)
         if form is None:
             self._send(HTTPStatus.BAD_REQUEST)
             return
+        operation = form.get("operation", [""])[0] if route in uninstall_routes else ""
+        if not session:
+            self._invalidate_uninstall_operation(operation)
+            self._send(HTTPStatus.UNAUTHORIZED)
+            return
         supplied = form.get("csrf", [""])[0]
         if not hmac.compare_digest(supplied, csrf_token(session)):
+            self._invalidate_uninstall_operation(operation)
             self._send(HTTPStatus.BAD_REQUEST)
             return
         if route in {"/logout", "/revoke-all"}:
@@ -563,42 +606,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, body)
             return
         if route == "/uninstall/cancel":
-            operation = form.get("operation", [""])[0]
             self._cancel_uninstall_confirmations(session, operation)
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
             return
         if route == "/uninstall/scope":
-            operation = form.get("operation", [""])[0]
             scope = form.get("scope", [""])[0]
-            pending = self._take_uninstall_confirmation(operation, session, supplied, 1)
-            if pending is None or scope not in UNINSTALL_PHRASES:
-                self._cancel_uninstall_confirmations(session, operation)
+            pending = self._advance_uninstall_scope(operation, session, supplied, scope)
+            if pending is None:
                 self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
                 return
-            issued, expires, boot_id, expected_session, _stage, _old_scope = pending
-            with self.confirmation_lock:
-                current = type(self).uninstall_confirmations.get(operation)
-                if current != pending:
-                    self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
-                    return
-                type(self).uninstall_confirmations[operation] = (issued, expires, boot_id, expected_session, 2, scope)
             phrase = UNINSTALL_PHRASES[scope]
             consequence = "Configuration will be retained." if scope == "keep" else "Configuration, credentials, logs, and managed Tailscale files will also be removed."
             body = f'''<!doctype html><html lang="en"><body><main><h1>Confirmation 3 of 3</h1><p><strong>{escape(consequence)}</strong></p><p>Type this exact phrase: <code>{escape(phrase)}</code></p><form method="post" action="/uninstall/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><input type="hidden" name="scope" value="{scope}"><label>Exact destructive-action phrase<input name="phrase" autocomplete="off" required></label><button type="submit">Execute selected uninstall</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form></main></body></html>'''.encode()
             self._send(HTTPStatus.OK, body)
             return
         if route == "/uninstall/apply":
-            operation = form.get("operation", [""])[0]
             scope = form.get("scope", [""])[0]
             phrase = form.get("phrase", [""])[0]
-            pending = self._take_uninstall_confirmation(operation, session, supplied, 2)
-            with self.confirmation_lock:
-                type(self).uninstall_confirmations.pop(operation, None)
-            if pending is None or scope != pending[5] or phrase != UNINSTALL_PHRASES.get(scope):
+            selected = self._consume_uninstall_final(operation, session, supplied, scope, phrase)
+            if selected is None:
                 self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
                 return
             try:
-                start_uninstall(scope)
+                start_uninstall(selected)
             except (OSError, ValueError):
                 self._send(HTTPStatus.CONFLICT, b"Uninstall could not be started.", "text/plain; charset=utf-8")
                 return

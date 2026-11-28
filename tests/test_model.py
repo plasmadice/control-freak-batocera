@@ -1,3 +1,5 @@
+import pytest
+
 from control_freak.model import Action, AppModel, RowKind, build_fixture_model
 
 
@@ -390,3 +392,43 @@ def test_uninstall_cancel_and_wrong_sequence_leave_state_unchanged() -> None:
         assert model.pending_confirmation is None
         assert model.last_action is None
         assert model.running is True
+
+
+@pytest.mark.parametrize("row_id", ["uninstall-keep", "uninstall-all"])
+def test_uninstall_stale_action_batch_cannot_cross_render_boundaries(row_id: str) -> None:
+    model = build_fixture_model()
+    model.select(row_id)
+    reported_batch = [
+        Action.SELECT,
+        Action.SELECT,
+        Action.RIGHT,
+        Action.UP,
+        Action.DOWN,
+        Action.LEFT,
+        Action.RIGHT,
+        Action.SELECT,
+    ]
+
+    def rendered_frame(actions: list[Action]) -> None:
+        for action in actions:
+            if model.dispatch(action):
+                break
+
+    rendered_frame(reported_batch)
+    assert model.pending_confirmation is not None
+    assert model.pending_confirmation.stage == 1
+    assert model.last_action is None
+
+    rendered_frame(reported_batch[1:])
+    assert model.pending_confirmation is not None
+    assert model.pending_confirmation.stage == 2
+    assert model.last_action is None
+
+    rendered_frame(reported_batch[2:])
+    assert model.pending_confirmation is not None
+    assert model.pending_confirmation.stage == 3
+    assert model.last_action is None
+
+    rendered_frame(reported_batch[3:])
+    assert model.pending_confirmation is None
+    assert model.last_action == row_id

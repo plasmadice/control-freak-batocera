@@ -76,6 +76,9 @@ TRUST_STATEMENT = "trust.json"
 TRUST_SIGNATURE = "trust.sig"
 QUARANTINE = re.compile(r"^\.control-freak-remove-[0-9a-f]{24}$")
 PURGE_QUARANTINE = re.compile(r"^\.purge-[0-9a-f]{24}$")
+INSTALL_STAGING = re.compile(r"^\.(?:control-freak-stage|release-source|source-snapshot)-.+$")
+ATOMIC_TEMP = re.compile(r"^\..+\.tmp-[0-9a-f]{24}$")
+PYGAME_PARTIAL = re.compile(r"^\.control-freak-exchange-[0-9a-f]{24}$")
 LOCK_FILE = ".control-freak.lock"
 _ACTIVE_LIFECYCLE_LOCK: int | None = None
 OS_RELEASE_PATH = Path("/etc/os-release")
@@ -1411,27 +1414,98 @@ def stale_registration_bytes(data: bytes) -> bytes:
     return prefix + ET.tostring(root, encoding="utf-8") + suffix
 
 
-def _uninstalled_registration_targets_absent(root: Path) -> bool:
-    targets = (
-        root / APP_REL,
-        root / LEGACY_APP_REL,
-        root / SERVICES_REL / SERVICE_NAME,
-        root / NATIVE_LAUNCHER_REL,
-        root / OVERLAY_REL,
-        root / LIBRARY_REL,
-    )
-    if not all(not target.exists() and not target.is_symlink() for target in targets):
-        return False
-    state = root / APP_PARENT_REL
+def _entry_absent(root: Path, relative: Path) -> bool:
+    """Prove an entry absent without following any component or final symlink."""
     try:
-        names = os.listdir(state)
-    except FileNotFoundError:
+        parent_fd = _open_dir(root / relative.parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
         return False
-    return not any(
-        name in {UNINSTALL_INTENT, UNINSTALL_JOURNAL, PURGE_JOURNAL, LIFECYCLE_JOURNAL}
-        or QUARANTINE.fullmatch(name)
-        for name in names
+    try:
+        try:
+            os.stat(relative.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        return False
+    finally:
+        os.close(parent_fd)
+
+
+def _uninstalled_registration_targets_absent(root: Path) -> bool:
+    # Recovery is intentionally stricter than uninstall detection: every managed
+    # publication surface and every crash artifact must be provably absent.
+    targets = (
+        APP_REL,
+        LEGACY_APP_REL,
+        SERVICES_REL / SERVICE_NAME,
+        SERVICES_REL / TAILSCALE_SERVICE_NAME,
+        NATIVE_LAUNCHER_REL.parent,
+        OVERLAY_REL,
+        LIBRARY_REL,
     )
+    if not all(_entry_absent(root, target) for target in targets):
+        return False
+
+    try:
+        state_fd = _open_dir(root / APP_PARENT_REL)
+    except OSError:
+        return False
+    try:
+        incomplete_names = {
+            "app",
+            "releases",
+            ROOT_MANIFEST,
+            CURRENT,
+            LIFECYCLE_JOURNAL,
+            ACTIVATION_JOURNAL,
+            INSTALL_ACTIVATION,
+            UNINSTALL_INTENT,
+            UNINSTALL_JOURNAL,
+            PURGE_JOURNAL,
+            RUNTIME_LOCKOUT,
+            "web.pid",
+        }
+        if any(
+            name in incomplete_names
+            or QUARANTINE.fullmatch(name)
+            or PURGE_QUARANTINE.fullmatch(name)
+            or INSTALL_STAGING.fullmatch(name)
+            or ATOMIC_TEMP.fullmatch(name)
+            for name in os.listdir(state_fd)
+        ):
+            return False
+    finally:
+        os.close(state_fd)
+
+    try:
+        services_fd = _open_dir(root / SERVICES_REL)
+    except (FileNotFoundError, NotADirectoryError):
+        services_fd = None
+    except OSError:
+        return False
+    if services_fd is not None:
+        try:
+            if any(
+                name in {SERVICE_NAME, TAILSCALE_SERVICE_NAME}
+                or name.startswith(f".{SERVICE_NAME}.tmp-")
+                or name.startswith(f".{TAILSCALE_SERVICE_NAME}.")
+                for name in os.listdir(services_fd)
+            ):
+                return False
+        finally:
+            os.close(services_fd)
+
+    try:
+        pygame_fd = _open_shared_pygame_dir(root / LEGACY_APP_PARENT_REL)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, RuntimeError):
+        return False
+    try:
+        return not any(PYGAME_PARTIAL.fullmatch(name) for name in os.listdir(pygame_fd))
+    finally:
+        os.close(pygame_fd)
 
 
 def _recover_stale_registration_locked(root: Path, *, dry_run: bool = False, strict: bool = False) -> bool:

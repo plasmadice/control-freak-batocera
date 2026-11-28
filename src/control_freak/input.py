@@ -178,6 +178,10 @@ class EventRouter:
         self.last_pad_activity = float("-inf")
         self.pending_keys: list[tuple[float, Action]] = []
 
+    def fence(self) -> None:
+        """Discard input observed before a newly rendered focus/confirmation state."""
+        self.pending_keys = []
+
     def actions(self, events: list[pygame.event.Event], now: float | None = None) -> list[Action]:
         timestamp = time.monotonic() if now is None else now
         pad_types = {

@@ -7,7 +7,7 @@ import re
 import socket
 import ssl
 import subprocess
-from threading import Thread
+from threading import Barrier, Lock, Thread
 from typing import Any, cast
 from urllib.parse import urlencode
 
@@ -566,6 +566,114 @@ def test_web_uninstall_cancel_scope_change_and_bad_phrase_fail_closed(monkeypatc
         assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "all"}, cookie)[0] == 200
         bad = {"csrf": csrf, "operation": operation, "scope": "all", "phrase": "remove it"}
         assert post(server, "/uninstall/apply", bad, cookie)[0] == 409
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_web_uninstall_final_capability_is_atomically_consumed_once(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    calls_lock = Lock()
+
+    def launched(scope: str) -> None:
+        with calls_lock:
+            calls.append(scope)
+
+    monkeypatch.setattr(web, "start_uninstall", launched)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie, csrf = authenticated(server, state)
+        operation = uninstall_operation(post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2])
+        assert post(
+            server,
+            "/uninstall/scope",
+            {"csrf": csrf, "operation": operation, "scope": "all"},
+            cookie,
+        )[0] == 200
+
+        class TwoRequestLock:
+            def __init__(self) -> None:
+                self.lock = Lock()
+                self.count_lock = Lock()
+                self.barrier = Barrier(2)
+                self.count = 0
+
+            def __enter__(self):
+                with self.count_lock:
+                    self.count += 1
+                    rendezvous = self.count <= 2
+                if rendezvous:
+                    self.barrier.wait(timeout=2)
+                self.lock.acquire()
+                return self
+
+            def __exit__(self, *_args) -> None:
+                self.lock.release()
+
+        cast(Any, server.configured_handler).confirmation_lock = TwoRequestLock()
+        values = {
+            "csrf": csrf,
+            "operation": operation,
+            "scope": "all",
+            "phrase": web.UNINSTALL_PHRASES["all"],
+        }
+        statuses: list[int] = []
+        status_lock = Lock()
+
+        def submit() -> None:
+            status = post(server, "/uninstall/apply", values, cookie)[0]
+            with status_lock:
+                statuses.append(status)
+
+        clients = [Thread(target=submit), Thread(target=submit)]
+        for client in clients:
+            client.start()
+        for client in clients:
+            client.join(timeout=3)
+
+        assert sorted(statuses) == [202, 409]
+        assert calls == ["all"]
+        assert post(server, "/uninstall/apply", values, cookie)[0] == 409
+        assert calls == ["all"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("csrf_value", ["", "wrong"])
+def test_web_uninstall_bad_final_csrf_consumes_operation(monkeypatch, tmp_path: Path, csrf_value: str) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "start_uninstall", lambda selected: calls.append(selected))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie, csrf = authenticated(server, state)
+        operation = uninstall_operation(post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2])
+        assert post(
+            server,
+            "/uninstall/scope",
+            {"csrf": csrf, "operation": operation, "scope": "keep"},
+            cookie,
+        )[0] == 200
+        values = {
+            "csrf": csrf_value,
+            "operation": operation,
+            "scope": "keep",
+            "phrase": web.UNINSTALL_PHRASES["keep"],
+        }
+        assert post(server, "/uninstall/apply", values, cookie)[0] == 400
+        values["csrf"] = csrf
+        assert post(server, "/uninstall/apply", values, cookie)[0] == 409
         assert calls == []
     finally:
         server.shutdown()

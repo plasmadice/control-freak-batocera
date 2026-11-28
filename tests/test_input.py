@@ -124,6 +124,15 @@ def test_keyboard_echo_is_suppressed_when_it_arrives_before_pad_event() -> None:
     assert router.actions([], now=10.1) == []
 
 
+def test_render_fence_discards_delayed_pre_transition_keyboard_action() -> None:
+    router = EventRouter()
+
+    assert router.actions([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)], now=10.0) == []
+    router.fence()
+
+    assert router.actions([], now=10.1) == []
+
+
 def test_diagonal_hat_emits_one_action_with_vertical_priority() -> None:
     assert actions_for_event(pygame.event.Event(pygame.JOYHATMOTION, value=(1, 1))) == [Action.UP]
     assert actions_for_event(pygame.event.Event(pygame.JOYHATMOTION, value=(-1, -1))) == [Action.DOWN]

@@ -174,26 +174,30 @@ class AppModel:
         tailscale_address.qr_value = f"{tailscale_address.value}/pair?token={token}" if tailscale.value and token else None
         tailscale_address.reason = "" if tailscale.value else "Enable Tailscale access to show this address."
 
-    def dispatch(self, action: Action) -> None:
+    def dispatch(self, action: Action) -> bool:
+        """Apply one action and report whether later queued input needs a render fence."""
         if self.overlay_pages:
             if action in (Action.BACK, Action.SELECT):
                 self.overlay_pages = []
+                return True
             elif action in (Action.DOWN, Action.RIGHT):
                 self.overlay_page = min(len(self.overlay_pages) - 1, self.overlay_page + 1)
             elif action in (Action.UP, Action.LEFT):
                 self.overlay_page = max(0, self.overlay_page - 1)
-            return
+            return False
         if self.pending_confirmation:
             confirmation = self.pending_confirmation
             if action is Action.BACK:
                 self.pending_confirmation = None
+                return True
             elif confirmation.row_id in UNINSTALL_ROWS:
-                self._dispatch_uninstall_confirmation(confirmation, action)
+                return self._dispatch_uninstall_confirmation(confirmation, action)
             elif action is confirmation.confirm_action:
                 row = self.row(confirmation.row_id)
                 self.pending_confirmation = None
                 self._apply(row)
-            return
+                return True
+            return False
 
         if action is Action.BACK:
             if self.rows_focused:
@@ -201,7 +205,7 @@ class AppModel:
                 self.row_index = 0
             else:
                 self.running = False
-            return
+            return True
 
         if not self.rows_focused:
             if action is Action.UP:
@@ -212,7 +216,8 @@ class AppModel:
                 self.row_index = 0
             elif action in (Action.RIGHT, Action.SELECT):
                 self.rows_focused = True
-            return
+                return True
+            return False
 
         if action is Action.UP:
             self.row_index = max(0, self.row_index - 1)
@@ -221,12 +226,14 @@ class AppModel:
         elif action is Action.LEFT:
             self.rows_focused = False
             self.row_index = 0
+            return True
         elif action is Action.SELECT:
-            self._activate(self.current_row)
+            return self._activate(self.current_row)
+        return False
 
-    def _activate(self, row: SettingRow) -> None:
+    def _activate(self, row: SettingRow) -> bool:
         if not row.available or row.kind is RowKind.READONLY:
-            return
+            return False
         if row.id in UNINSTALL_ROWS:
             scope, _consequence = _uninstall_scope(row.id)
             self.pending_confirmation = Confirmation(
@@ -234,7 +241,7 @@ class AppModel:
                 "Uninstall Control Freak",
                 f"Confirmation 1 of 3: begin uninstall review? No changes occur until all three confirmations complete. Selected path: {scope}.",
             )
-            return
+            return True
         if row.confirm:
             message = row.confirm
             if row.id == "web-access" and bool(row.value):
@@ -242,14 +249,15 @@ class AppModel:
             elif row.id == "batocera-service" and bool(row.value):
                 message = "Disable the Batocera service? The Web app and background audio-output blacklist enforcement will stop. The local Control Freak app will remain available."
             self.pending_confirmation = Confirmation(row.id, row.label, message)
-            return
+            return True
         self._apply(row)
+        return False
 
-    def _dispatch_uninstall_confirmation(self, confirmation: Confirmation, action: Action) -> None:
+    def _dispatch_uninstall_confirmation(self, confirmation: Confirmation, action: Action) -> bool:
         scope, consequence = _uninstall_scope(confirmation.row_id)
         if confirmation.stage == 1:
             if action is not Action.SELECT:
-                return
+                return False
             self.pending_confirmation = Confirmation(
                 confirmation.row_id,
                 "Confirm retention choice",
@@ -257,10 +265,10 @@ class AppModel:
                 stage=2,
                 confirm_action=Action.RIGHT,
             )
-            return
+            return True
         if confirmation.stage == 2:
             if action is not Action.RIGHT:
-                return
+                return False
             self.pending_confirmation = Confirmation(
                 confirmation.row_id,
                 "Final uninstall confirmation",
@@ -268,10 +276,10 @@ class AppModel:
                 stage=3,
                 sequence=UNINSTALL_SEQUENCE,
             )
-            return
+            return True
         if confirmation.stage != 3 or not confirmation.sequence:
             self.pending_confirmation = None
-            return
+            return True
         expected = confirmation.sequence[confirmation.sequence_index]
         if action is expected:
             confirmation.sequence_index += 1
@@ -279,8 +287,10 @@ class AppModel:
                 row = self.row(confirmation.row_id)
                 self.pending_confirmation = None
                 self._apply(row)
+                return True
         else:
             confirmation.sequence_index = 1 if action is confirmation.sequence[0] else 0
+        return False
 
     def _apply(self, row: SettingRow) -> None:
         if row.kind is RowKind.TOGGLE:

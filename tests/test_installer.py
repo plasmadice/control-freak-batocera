@@ -2156,6 +2156,92 @@ def test_stale_registration_recovery_fails_closed(tmp_path: Path, source_root: P
     assert pygame_gamelist.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("name", "directory"),
+    [
+        (".control-freak-stage-interrupted", True),
+        (".release-source-interrupted", True),
+        (".source-snapshot-interrupted", True),
+        ("releases", True),
+        (installer.CURRENT, False),
+        (installer.ROOT_MANIFEST, False),
+        (installer.LIFECYCLE_JOURNAL, False),
+        (installer.ACTIVATION_JOURNAL, False),
+        (installer.INSTALL_ACTIVATION, False),
+        (installer.UNINSTALL_INTENT, False),
+        (installer.UNINSTALL_JOURNAL, False),
+        (installer.PURGE_JOURNAL, False),
+        (installer.RUNTIME_LOCKOUT, False),
+        ("web.pid", False),
+        (".control-freak-remove-0123456789abcdef01234567", True),
+        (".purge-0123456789abcdef01234567", True),
+        (".current.json.tmp-0123456789abcdef01234567", False),
+    ],
+)
+def test_stale_registration_recovery_refuses_install_state_artifacts(
+    tmp_path: Path, source_root: Path, name: str, directory: bool,
+) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    duplicate = _stale_es_duplicate(gamelist.read_bytes())
+    uninstall(tmp_path, purge=False)
+    gamelist.write_bytes(duplicate)
+    artifact = tmp_path / installer.APP_PARENT_REL / name
+    artifact.mkdir() if directory else artifact.write_text("partial")
+    before = gamelist.read_bytes()
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        installer.APP_REL,
+        installer.SERVICES_REL / f".{installer.SERVICE_NAME}.tmp-0123456789abcdef01234567",
+        installer.SERVICES_REL / installer.TAILSCALE_SERVICE_NAME,
+        installer.SERVICES_REL / f".{installer.TAILSCALE_SERVICE_NAME}.0123456789abcdef",
+        installer.NATIVE_LAUNCHER_REL.parent,
+        installer.LIBRARY_REL,
+        installer.OVERLAY_REL,
+        installer.LEGACY_APP_REL,
+    ],
+)
+def test_stale_registration_recovery_refuses_publication_remnants(
+    tmp_path: Path, source_root: Path, relative: Path,
+) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    duplicate = _stale_es_duplicate(gamelist.read_bytes())
+    uninstall(tmp_path, purge=False)
+    gamelist.write_bytes(duplicate)
+    artifact = tmp_path / relative
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    if relative.suffix:
+        artifact.write_text("partial")
+    else:
+        artifact.mkdir(exist_ok=True)
+    before = gamelist.read_bytes()
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+def test_stale_registration_recovery_refuses_shared_gamelist_transaction_artifacts(
+    tmp_path: Path, source_root: Path,
+) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    duplicate = _stale_es_duplicate(gamelist.read_bytes())
+    uninstall(tmp_path, purge=False)
+    gamelist.write_bytes(duplicate)
+    (gamelist.parent / ".control-freak-exchange-0123456789abcdef01234567").write_text("partial")
+    before = gamelist.read_bytes()
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
 def test_emulationstation_refresh_proves_cached_process_exited_and_rejects_failure(tmp_path: Path) -> None:
     commands = []
     process_root = tmp_path / "proc"
