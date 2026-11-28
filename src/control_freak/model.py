@@ -54,6 +54,22 @@ class Confirmation:
     row_id: str
     title: str
     message: str
+    stage: int = 1
+    confirm_action: Action = Action.SELECT
+    sequence: tuple[Action, ...] = ()
+    sequence_index: int = 0
+
+
+UNINSTALL_ROWS = {"uninstall-keep", "uninstall-all"}
+UNINSTALL_SEQUENCE = (Action.UP, Action.DOWN, Action.LEFT, Action.RIGHT, Action.SELECT)
+
+
+def _uninstall_scope(row_id: str) -> tuple[str, str]:
+    if row_id == "uninstall-keep":
+        return "KEEP CONFIGURATION", "Control Freak will be removed. Device configuration is retained for a later reinstall."
+    if row_id == "uninstall-all":
+        return "REMOVE EVERYTHING", "Control Freak, its configuration, credentials, logs, and managed Tailscale files will be removed."
+    raise ValueError("invalid uninstall row")
 
 
 def _audio_output_type(label: str) -> tuple[str, int | None]:
@@ -168,12 +184,15 @@ class AppModel:
                 self.overlay_page = max(0, self.overlay_page - 1)
             return
         if self.pending_confirmation:
-            if action is Action.SELECT:
-                row = self.row(self.pending_confirmation.row_id)
+            confirmation = self.pending_confirmation
+            if action is Action.BACK:
+                self.pending_confirmation = None
+            elif confirmation.row_id in UNINSTALL_ROWS:
+                self._dispatch_uninstall_confirmation(confirmation, action)
+            elif action is confirmation.confirm_action:
+                row = self.row(confirmation.row_id)
                 self.pending_confirmation = None
                 self._apply(row)
-            elif action is Action.BACK:
-                self.pending_confirmation = None
             return
 
         if action is Action.BACK:
@@ -208,6 +227,14 @@ class AppModel:
     def _activate(self, row: SettingRow) -> None:
         if not row.available or row.kind is RowKind.READONLY:
             return
+        if row.id in UNINSTALL_ROWS:
+            scope, _consequence = _uninstall_scope(row.id)
+            self.pending_confirmation = Confirmation(
+                row.id,
+                "Uninstall Control Freak",
+                f"Confirmation 1 of 3: begin uninstall review? No changes occur until all three confirmations complete. Selected path: {scope}.",
+            )
+            return
         if row.confirm:
             message = row.confirm
             if row.id == "web-access" and bool(row.value):
@@ -217,6 +244,43 @@ class AppModel:
             self.pending_confirmation = Confirmation(row.id, row.label, message)
             return
         self._apply(row)
+
+    def _dispatch_uninstall_confirmation(self, confirmation: Confirmation, action: Action) -> None:
+        scope, consequence = _uninstall_scope(confirmation.row_id)
+        if confirmation.stage == 1:
+            if action is not Action.SELECT:
+                return
+            self.pending_confirmation = Confirmation(
+                confirmation.row_id,
+                "Confirm retention choice",
+                f"Confirmation 2 of 3: {scope}. {consequence} Press Right to explicitly confirm this exact retention choice, or Back to cancel.",
+                stage=2,
+                confirm_action=Action.RIGHT,
+            )
+            return
+        if confirmation.stage == 2:
+            if action is not Action.RIGHT:
+                return
+            self.pending_confirmation = Confirmation(
+                confirmation.row_id,
+                "Final uninstall confirmation",
+                f"Confirmation 3 of 3: enter the exact controller sequence Up, Down, Left, Right, then Confirm to execute {scope}. Back cancels without changes.",
+                stage=3,
+                sequence=UNINSTALL_SEQUENCE,
+            )
+            return
+        if confirmation.stage != 3 or not confirmation.sequence:
+            self.pending_confirmation = None
+            return
+        expected = confirmation.sequence[confirmation.sequence_index]
+        if action is expected:
+            confirmation.sequence_index += 1
+            if confirmation.sequence_index == len(confirmation.sequence):
+                row = self.row(confirmation.row_id)
+                self.pending_confirmation = None
+                self._apply(row)
+        else:
+            confirmation.sequence_index = 1 if action is confirmation.sequence[0] else 0
 
     def _apply(self, row: SettingRow) -> None:
         if row.kind is RowKind.TOGGLE:
@@ -392,8 +456,8 @@ def build_fixture_model(
                 "Diagnostics and carefully bounded machine actions.",
                 [
                     SettingRow("batocera-service", "Batocera service", "Start Control Freak automatically with Batocera. This keeps the Web app and audio-output blacklist enforcement available in the background.", RowKind.TOGGLE, service_enabled, confirm="Enable the Control Freak Batocera service at startup?"),
-                    SettingRow("uninstall-keep", "Uninstall; keep configuration", "Remove Control Freak while retaining device configuration for a later reinstall.", RowKind.ACTION, "Uninstall", confirm="Uninstall Control Freak and keep its configuration? The app will close when removal begins."),
-                    SettingRow("uninstall-all", "Uninstall; remove everything", "Remove Control Freak and all of its configuration, credentials, logs, and managed Tailscale files.", RowKind.ACTION, "Remove everything", level="danger", confirm="Permanently remove Control Freak and all of its data? This cannot be undone."),
+                    SettingRow("uninstall-keep", "Uninstall; keep configuration", "Remove Control Freak while retaining device configuration for a later reinstall. Three explicit confirmations are required.", RowKind.ACTION, "Review uninstall"),
+                    SettingRow("uninstall-all", "Uninstall; remove everything", "Remove Control Freak and all of its configuration, credentials, logs, and managed Tailscale files. Three explicit confirmations are required.", RowKind.ACTION, "Review removal", level="danger"),
                 ],
             ),
         ],

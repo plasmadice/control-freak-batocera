@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pygame
 
-from .model import AppModel, RowKind, SettingRow
+from .model import Action, AppModel, RowKind, SettingRow
 from .text import wrap_text
 
 WIDTH = 1280
@@ -240,15 +240,24 @@ def _modal(surface: pygame.Surface, model: AppModel) -> None:
     rect = pygame.Rect(372, 194, 536, 332)
     pygame.draw.rect(surface, PANEL_ALT, rect, border_radius=8)
     pygame.draw.rect(surface, AMBER, rect, 2, border_radius=8)
-    label(surface, "CONFIRM CHANGE", rect.x + 34, rect.y + 30, 12, AMBER, True)
+    heading = f"CONFIRMATION {confirmation.stage} OF 3" if confirmation.row_id.startswith("uninstall-") else "CONFIRM CHANGE"
+    label(surface, heading, rect.x + 34, rect.y + 30, 12, AMBER, True)
     label(surface, confirmation.title, rect.x + 34, rect.y + 61, 27, TEXT, True)
     y = rect.y + 110
     for line in wrap_text(confirmation.message, font(17), rect.w - 68):
         label(surface, line, rect.x + 34, y, 17, MUTED)
         y += 24
 
+    if confirmation.sequence:
+        names = {Action.UP: "UP", Action.DOWN: "DOWN", Action.LEFT: "LEFT", Action.RIGHT: "RIGHT", Action.SELECT: "CONFIRM"}
+        progress = confirmation.sequence_index
+        action_label = f"SEQUENCE {progress}/{len(confirmation.sequence)} · NEXT {names[confirmation.sequence[progress]]}"
+    elif confirmation.confirm_action is Action.RIGHT:
+        action_label = "RIGHT  CONFIRM SCOPE"
+    else:
+        action_label = "A / ENTER  CONFIRM"
     pygame.draw.rect(surface, AMBER, (rect.x + 34, rect.bottom - 74, 215, 42), border_radius=4)
-    label(surface, "A / ENTER  CONFIRM", rect.x + 51, rect.bottom - 63, 14, INK, True)
+    label(surface, action_label, rect.x + 45, rect.bottom - 62, 11, INK, True)
     pygame.draw.rect(surface, PANEL, (rect.x + 266, rect.bottom - 74, 236, 42), border_radius=4)
     pygame.draw.rect(surface, RULE, (rect.x + 266, rect.bottom - 74, 236, 42), 1, border_radius=4)
     label(surface, "B / ESC  CANCEL", rect.x + 285, rect.bottom - 63, 14, TEXT, True)

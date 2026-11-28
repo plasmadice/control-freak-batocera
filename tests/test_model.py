@@ -337,3 +337,56 @@ def test_choice_cycles_and_unavailable_rows_do_nothing() -> None:
     model.dispatch(Action.SELECT)
     assert model.pending_confirmation is None
     assert model.last_action is None
+
+
+def test_uninstall_requires_three_distinct_bound_confirmations() -> None:
+    for row_id in ("uninstall-keep", "uninstall-all"):
+        model = build_fixture_model()
+        model.select(row_id)
+        assert model.last_action is None
+
+        model.dispatch(Action.SELECT)
+        assert model.pending_confirmation is not None
+        assert model.pending_confirmation.stage == 1
+        assert model.last_action is None
+
+        model.dispatch(Action.SELECT)
+        assert model.pending_confirmation is not None
+        assert model.pending_confirmation.stage == 2
+        assert model.pending_confirmation.row_id == row_id
+        assert model.last_action is None
+
+        # Replayed Confirm cannot accept the scope stage.
+        model.dispatch(Action.SELECT)
+        assert model.pending_confirmation.stage == 2
+        assert model.last_action is None
+        model.dispatch(Action.RIGHT)
+        assert model.pending_confirmation.stage == 3
+        assert model.pending_confirmation.row_id == row_id
+        assert model.last_action is None
+
+        for action in (Action.UP, Action.DOWN, Action.LEFT, Action.RIGHT):
+            model.dispatch(action)
+            assert model.last_action is None
+        model.dispatch(Action.SELECT)
+        assert model.pending_confirmation is None
+        assert model.last_action == row_id
+
+
+def test_uninstall_cancel_and_wrong_sequence_leave_state_unchanged() -> None:
+    for cancel_stage in (1, 2, 3):
+        model = build_fixture_model()
+        model.select("uninstall-all")
+        model.dispatch(Action.SELECT)
+        if cancel_stage >= 2:
+            model.dispatch(Action.SELECT)
+        if cancel_stage >= 3:
+            model.dispatch(Action.RIGHT)
+            model.dispatch(Action.UP)
+            model.dispatch(Action.SELECT)  # Wrong sequence resets progress instead of skipping ahead.
+            assert model.pending_confirmation is not None
+            assert model.pending_confirmation.sequence_index == 0
+        model.dispatch(Action.BACK)
+        assert model.pending_confirmation is None
+        assert model.last_action is None
+        assert model.running is True

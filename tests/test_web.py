@@ -99,6 +99,20 @@ def post(server, path: str, values: dict[str, str], cookie: str = "") -> tuple[i
     return result
 
 
+def authenticated(server, state: dict) -> tuple[str, str]:
+    status, headers, _body = request(server, f'/pair?token={state["pairing_token"]}')
+    assert status == 303
+    cookie = headers["set-cookie"].split(";", 1)[0]
+    token = cookie.split("=", 1)[1]
+    return cookie, csrf_token(token)
+
+
+def uninstall_operation(body: bytes) -> str:
+    match = re.search(rb'name="operation" value="([^"]+)"', body)
+    assert match is not None
+    return match.group(1).decode()
+
+
 def test_pin_login_opens_dashboard_without_consuming_pairing_route(tmp_path: Path) -> None:
     state_path = tmp_path / "web.json"
     state = update_state(state_path, enabled=True, tailscale=False)
@@ -488,3 +502,149 @@ def test_web_audio_status_separates_policy_from_enforcement(monkeypatch) -> None
 
     assert b"Blocked policy" in page
     assert b"kept muted" not in page
+
+
+@pytest.mark.parametrize("scope", ["keep", "all"])
+def test_web_uninstall_requires_three_confirmations_and_invokes_bound_scope_once(monkeypatch, tmp_path: Path, scope: str) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "start_uninstall", lambda selected: calls.append(selected))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie, csrf = authenticated(server, state)
+        assert b"three separate confirmations" in request(server, "/", cookie)[2]
+        assert calls == []
+
+        status, _headers, body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)
+        assert status == 200 and b"Confirmation 2 of 3" in body
+        operation = uninstall_operation(body)
+        assert calls == []
+
+        status, _headers, body = post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": scope}, cookie)
+        assert status == 200 and b"Confirmation 3 of 3" in body
+        assert calls == []
+
+        values = {"csrf": csrf, "operation": operation, "scope": scope, "phrase": web.UNINSTALL_PHRASES[scope]}
+        assert post(server, "/uninstall/apply", values, cookie)[0] == 202
+        assert calls == [scope]
+        assert post(server, "/uninstall/apply", values, cookie)[0] == 409
+        assert calls == [scope]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_web_uninstall_cancel_scope_change_and_bad_phrase_fail_closed(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "start_uninstall", lambda selected: calls.append(selected))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie, csrf = authenticated(server, state)
+        body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2]
+        operation = uninstall_operation(body)
+        assert post(server, "/uninstall/cancel", {"csrf": csrf, "operation": operation}, cookie)[0] == 303
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "all"}, cookie)[0] == 409
+
+        body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2]
+        operation = uninstall_operation(body)
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "keep"}, cookie)[0] == 200
+        changed = {"csrf": csrf, "operation": operation, "scope": "all", "phrase": web.UNINSTALL_PHRASES["all"]}
+        assert post(server, "/uninstall/apply", changed, cookie)[0] == 409
+        correct = {"csrf": csrf, "operation": operation, "scope": "keep", "phrase": web.UNINSTALL_PHRASES["keep"]}
+        assert post(server, "/uninstall/apply", correct, cookie)[0] == 409
+
+        body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2]
+        operation = uninstall_operation(body)
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "all"}, cookie)[0] == 200
+        bad = {"csrf": csrf, "operation": operation, "scope": "all", "phrase": "remove it"}
+        assert post(server, "/uninstall/apply", bad, cookie)[0] == 409
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_web_uninstall_is_csrf_session_expiry_and_restart_bound(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    now = [1000.0]
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "start_uninstall", lambda selected: calls.append(selected))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cookie, csrf = authenticated(server, state)
+    try:
+        assert post(server, "/uninstall/start", {"csrf": "wrong"}, cookie)[0] == 400
+        body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2]
+        operation = uninstall_operation(body)
+        now[0] += web.UNINSTALL_CONFIRMATION_LIFETIME + 1
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "keep"}, cookie)[0] == 409
+
+        now[0] += 1
+        body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2]
+        operation = uninstall_operation(body)
+        refreshed = update_state(state_path, enabled=True, tailscale=False, rotate_pin=True)
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "keep"}, cookie)[0] == 401
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_web_uninstall_clock_rollback_and_logout_invalidate_pending_operation(monkeypatch, tmp_path: Path) -> None:
+    state_path = tmp_path / "web.json"
+    now = [10_000.0]
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    state = update_state(state_path, enabled=True, tailscale=False)
+    calls = []
+    monkeypatch.setattr(web, "start_uninstall", lambda selected: calls.append(selected))
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie, csrf = authenticated(server, state)
+        operation = uninstall_operation(post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2])
+        assert operation in server.configured_handler.uninstall_confirmations
+        assert post(server, "/logout", {"csrf": csrf}, cookie)[0] == 303
+        assert operation not in server.configured_handler.uninstall_confirmations
+
+        refreshed = update_state(state_path, enabled=True, tailscale=False, rotate_pin=True)
+        status, headers, _body = post(server, "/login", {"pin": refreshed["pin"]})
+        assert status == 303
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        csrf = csrf_token(cookie.split("=", 1)[1])
+        operation = uninstall_operation(post(server, "/uninstall/start", {"csrf": csrf}, cookie)[2])
+        now[0] -= web.CLOCK_TOLERANCE + 1
+        assert post(server, "/uninstall/scope", {"csrf": csrf, "operation": operation, "scope": "keep"}, cookie)[0] == 401
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, _body = post(server, "/login", {"pin": refreshed["pin"]})
+        assert status == 303
+        new_cookie = headers["set-cookie"].split(";", 1)[0]
+        new_csrf = csrf_token(new_cookie.split("=", 1)[1])
+        assert post(server, "/uninstall/scope", {"csrf": new_csrf, "operation": operation, "scope": "keep"}, new_cookie)[0] == 409
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

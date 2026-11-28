@@ -44,10 +44,17 @@ PIN_KDF = "pbkdf2-sha256"
 PIN_ITERATIONS = 240_000
 SESSION_IDLE_LIFETIME = 30 * 60
 SESSION_ABSOLUTE_LIFETIME = 24 * 60 * 60
+UNINSTALL_CONFIRMATION_LIFETIME = 5 * 60
 THROTTLE_MAX = 5 * 60
 CLOCK_TOLERANCE = 5
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+INSTALLER = Path("/userdata/system/control-freak/app/install_batocera.py")
+USERDATA = Path("/userdata")
+UNINSTALL_PHRASES = {
+    "keep": "UNINSTALL CONTROL FREAK AND KEEP CONFIGURATION",
+    "all": "REMOVE CONTROL FREAK AND ALL DATA",
+}
 
 
 def _private_regular(directory_fd: int, name: str) -> bool:
@@ -258,6 +265,22 @@ def csrf_token(token: str) -> str:
     return hmac.new(token.encode(), b"control-freak-csrf", hashlib.sha256).hexdigest()
 
 
+def start_uninstall(scope: str) -> None:
+    if scope not in UNINSTALL_PHRASES:
+        raise ValueError("invalid uninstall scope")
+    command = ["/usr/bin/python3", str(INSTALLER), "--root", str(USERDATA), "--uninstall"]
+    if scope == "all":
+        command.append("--purge-data")
+    subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
 def request_allowed(destination: str, state: dict, tailscale_ip: str | None, lan_ip: str | None) -> bool:
     if not state.get("enabled"):
         return False
@@ -337,6 +360,7 @@ dt{{color:var(--muted)}} dd{{margin:0;font-weight:700;overflow-wrap:anywhere}} .
 <section><h2>Blocked audio outputs</h2><p>This is the desired blacklist policy. Mute enforcement can fail independently.</p>{audio}</section>
 <section><h2>Tailscale setup</h2>{tailscale}</section>
 <section><h2>Browser sessions</h2><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Log out this browser</button></form><form method="post" action="/revoke-all"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Revoke all browser sessions</button></form></section>
+<section><h2>Uninstall Control Freak</h2><p>Uninstall requires three separate confirmations. You will confirm intent, explicitly confirm whether configuration is kept or removed, then enter an exact final phrase.</p><form method="post" action="/uninstall/start"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Confirmation 1: begin uninstall review</button></form></section>
 </main></body></html>""".encode()
 
 
@@ -352,6 +376,7 @@ class Handler(BaseHTTPRequestHandler):
     state_path: Path
     confirmation_lock = Lock()
     tailscale_confirmations: dict[str, tuple[float, str, str, str]] = {}
+    uninstall_confirmations: dict[str, tuple[float, float, str, str, int, str]] = {}
 
     def log_message(self, format: str, *args) -> None:
         pass
@@ -396,6 +421,45 @@ class Handler(BaseHTTPRequestHandler):
             if now - current["session_seen"] >= 30:
                 write_json(directory_fd, name, {**current, "session_seen": now})
         return cookie
+
+    def _new_uninstall_confirmation(self, session: str) -> str:
+        operation = secrets.token_urlsafe(24)
+        now = time.time()
+        value = (now, now + UNINSTALL_CONFIRMATION_LIFETIME, _boot_identity() or "", session, 1, "")
+        with self.confirmation_lock:
+            live = {
+                key: item for key, item in type(self).uninstall_confirmations.items()
+                if len(item) == 6 and item[0] - CLOCK_TOLERANCE <= now <= item[1]
+            }
+            type(self).uninstall_confirmations = dict(list(live.items())[-63:])
+            type(self).uninstall_confirmations[operation] = value
+        return operation
+
+    def _take_uninstall_confirmation(self, operation: str, session: str, csrf: str, stage: int) -> tuple[float, float, str, str, int, str] | None:
+        now = time.time()
+        with self.confirmation_lock:
+            pending = type(self).uninstall_confirmations.get(operation)
+            if pending is None:
+                return None
+            issued, expires, boot_id, expected_session, expected_stage, _scope = pending
+            valid = (
+                issued - CLOCK_TOLERANCE <= now <= expires
+                and boot_id == (_boot_identity() or "")
+                and hmac.compare_digest(expected_session, session)
+                and hmac.compare_digest(csrf_token(expected_session), csrf)
+                and expected_stage == stage
+            )
+            if not valid:
+                type(self).uninstall_confirmations.pop(operation, None)
+                return None
+            return pending
+
+    def _cancel_uninstall_confirmations(self, session: str, operation: str | None = None) -> None:
+        with self.confirmation_lock:
+            type(self).uninstall_confirmations = {
+                key: value for key, value in type(self).uninstall_confirmations.items()
+                if not hmac.compare_digest(value[3], session) or operation is not None and key != operation
+            }
 
     def do_GET(self) -> None:
         state = read_state(self.state_path)
@@ -475,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             return
-        if not session or route not in {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all"}:
+        if not session or route not in {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all", "/uninstall/start", "/uninstall/scope", "/uninstall/apply", "/uninstall/cancel"}:
             self._send(HTTPStatus.UNAUTHORIZED)
             return
         form = self._form(4096)
@@ -487,10 +551,58 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.BAD_REQUEST)
             return
         if route in {"/logout", "/revoke-all"}:
+            self._cancel_uninstall_confirmations(session)
             with locked(self.state_path) as (directory_fd, name):
                 current = _locked_state(directory_fd, name)
                 write_json(directory_fd, name, {**current, "session_salt": "", "session_hash": "", "session_created": 0, "session_seen": 0})
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": "cf_session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"})
+            return
+        if route == "/uninstall/start":
+            operation = self._new_uninstall_confirmation(session)
+            body = f'''<!doctype html><html lang="en"><body><main><h1>Confirmation 2 of 3</h1><p>Select and explicitly confirm the exact retention scope. Merely selecting an option is not confirmation.</p><form method="post" action="/uninstall/scope"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><label><input type="radio" name="scope" value="keep" required> Keep configuration — remove the app but retain device configuration for reinstall.</label><label><input type="radio" name="scope" value="all" required> Remove everything — also remove configuration, credentials, logs, and managed Tailscale files.</label><button type="submit">Confirm exact retention choice</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form></main></body></html>'''.encode()
+            self._send(HTTPStatus.OK, body)
+            return
+        if route == "/uninstall/cancel":
+            operation = form.get("operation", [""])[0]
+            self._cancel_uninstall_confirmations(session, operation)
+            self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
+            return
+        if route == "/uninstall/scope":
+            operation = form.get("operation", [""])[0]
+            scope = form.get("scope", [""])[0]
+            pending = self._take_uninstall_confirmation(operation, session, supplied, 1)
+            if pending is None or scope not in UNINSTALL_PHRASES:
+                self._cancel_uninstall_confirmations(session, operation)
+                self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
+                return
+            issued, expires, boot_id, expected_session, _stage, _old_scope = pending
+            with self.confirmation_lock:
+                current = type(self).uninstall_confirmations.get(operation)
+                if current != pending:
+                    self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
+                    return
+                type(self).uninstall_confirmations[operation] = (issued, expires, boot_id, expected_session, 2, scope)
+            phrase = UNINSTALL_PHRASES[scope]
+            consequence = "Configuration will be retained." if scope == "keep" else "Configuration, credentials, logs, and managed Tailscale files will also be removed."
+            body = f'''<!doctype html><html lang="en"><body><main><h1>Confirmation 3 of 3</h1><p><strong>{escape(consequence)}</strong></p><p>Type this exact phrase: <code>{escape(phrase)}</code></p><form method="post" action="/uninstall/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><input type="hidden" name="scope" value="{scope}"><label>Exact destructive-action phrase<input name="phrase" autocomplete="off" required></label><button type="submit">Execute selected uninstall</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form></main></body></html>'''.encode()
+            self._send(HTTPStatus.OK, body)
+            return
+        if route == "/uninstall/apply":
+            operation = form.get("operation", [""])[0]
+            scope = form.get("scope", [""])[0]
+            phrase = form.get("phrase", [""])[0]
+            pending = self._take_uninstall_confirmation(operation, session, supplied, 2)
+            with self.confirmation_lock:
+                type(self).uninstall_confirmations.pop(operation, None)
+            if pending is None or scope != pending[5] or phrase != UNINSTALL_PHRASES.get(scope):
+                self._send(HTTPStatus.CONFLICT, b"Uninstall confirmation expired or changed.", "text/plain; charset=utf-8")
+                return
+            try:
+                start_uninstall(scope)
+            except (OSError, ValueError):
+                self._send(HTTPStatus.CONFLICT, b"Uninstall could not be started.", "text/plain; charset=utf-8")
+                return
+            self._send(HTTPStatus.ACCEPTED, b"Uninstall started. This Web app will disconnect.", "text/plain; charset=utf-8")
             return
         if route == "/tailscale":
             name = form.get("name", [""])[0]
@@ -610,6 +722,8 @@ def make_server(address: tuple[str, int], state_path: Path = STATE_PATH) -> Boun
         pass
 
     ConfiguredHandler.state_path = state_path
+    ConfiguredHandler.tailscale_confirmations = {}
+    ConfiguredHandler.uninstall_confirmations = {}
     certificate, key = ensure_tls(state_path, [value for value in (_lan_ip(), _tailscale_ip()) if value])
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

@@ -13,14 +13,17 @@ from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
-CURRENT_RELEASE = "0.1.9"
+CURRENT_RELEASE = "0.1.10"
+CURRENT_STABLE_SEQUENCE = 11
 
 
 def test_project_and_runtime_versions_match_release() -> None:
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
 
     assert project["project"]["version"] == CURRENT_RELEASE
     assert __version__ == CURRENT_RELEASE
+    assert f"--release-id {CURRENT_RELEASE} --channel stable" in readme
 
 
 def release_source(tmp_path: Path, *, git: bool = True, version: str = "1.2.3", runtime_version: str | None = None) -> Path:
@@ -68,15 +71,15 @@ def release_source(tmp_path: Path, *, git: bool = True, version: str = "1.2.3", 
 def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(tmp_path: Path) -> None:
     source = release_source(tmp_path, version=CURRENT_RELEASE)
 
-    first = build_release(source, tmp_path / "one", CURRENT_RELEASE, "stable", ["43", "44"], 10, "Notes")
-    second = build_release(source, tmp_path / "two", CURRENT_RELEASE, "stable", ["43", "44"], 10, "Notes")
+    first = build_release(source, tmp_path / "one", CURRENT_RELEASE, "stable", ["43", "44"], CURRENT_STABLE_SEQUENCE, "Notes")
+    second = build_release(source, tmp_path / "two", CURRENT_RELEASE, "stable", ["43", "44"], CURRENT_STABLE_SEQUENCE, "Notes")
 
     assert first[0].read_bytes() == second[0].read_bytes()
     assert first[1].read_bytes() == second[1].read_bytes()
     value = json.loads(first[1].read_text())
     assert value["version"] == 2
     assert value["release_id"] == CURRENT_RELEASE
-    assert value["sequence"] == 10
+    assert value["sequence"] == CURRENT_STABLE_SEQUENCE
     assert value["runtime"]["trust_sha256"]
     assert len(value["runtime"]["source_tree"]) == 40
     assert value["runtime"]["tailscale"] == {
@@ -98,11 +101,11 @@ def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(
 def test_release_builder_requires_matching_outer_project_and_runtime_versions(tmp_path: Path) -> None:
     source = release_source(tmp_path / "outer")
     with pytest.raises(ValueError, match="release_id must match"):
-        build_release(source, tmp_path / "outer-output", CURRENT_RELEASE, "stable", ["43"], 10, "Notes")
+        build_release(source, tmp_path / "outer-output", CURRENT_RELEASE, "stable", ["43"], CURRENT_STABLE_SEQUENCE, "Notes")
 
-    inconsistent = release_source(tmp_path / "runtime", version=CURRENT_RELEASE, runtime_version="0.1.8")
+    inconsistent = release_source(tmp_path / "runtime", version=CURRENT_RELEASE, runtime_version="0.1.9")
     with pytest.raises(RuntimeError, match="do not agree"):
-        build_release(inconsistent, tmp_path / "runtime-output", CURRENT_RELEASE, "stable", ["43"], 10, "Notes")
+        build_release(inconsistent, tmp_path / "runtime-output", CURRENT_RELEASE, "stable", ["43"], CURRENT_STABLE_SEQUENCE, "Notes")
 
 
 def test_release_builder_rejects_unexpected_package_file(tmp_path: Path) -> None:

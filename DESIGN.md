@@ -17,6 +17,7 @@ Control Freak should read like a precise service tool built for a television, no
 - Moving right enters the settings rows; moving left returns to the section index.
 - Disabled values explain why they are unavailable.
 - Potentially disruptive actions use a confirmation layer with explicit consequences.
+- Uninstall uses three sequential, scope-bound confirmations; controller replay and browser session replay cannot skip a stage.
 - Color reinforces labels and never carries meaning alone.
 - Stable is the default update channel; nightly is explicit.
 

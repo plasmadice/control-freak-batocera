@@ -12,6 +12,7 @@ Control Freak is an independent community project. It is not affiliated with, en
 - UI-driven Tailscale installation and login without storing tailnet auth keys
 - persistent audio-output blacklist enforcement without changing physical audio configuration
 - Batocera service enablement and lifecycle management
+- local and Web uninstall flows with three separate confirmations and explicit keep-configuration/remove-everything choices
 - anonymous signed updates from public GitHub Releases, authenticated offline release notes, and one verified rollback target
 
 ## Compatibility
@@ -25,10 +26,16 @@ The Web app uses a persistent device-local self-signed HTTPS certificate. Browse
 The manifest-driven installer registers Control Freak in Batocera's built-in `pygame` EmulationStation system when the shared filesystem supports atomic path exchange and the exact `/userdata/roms/pygame` directory is owned by the installer euid and is not group- or world-writable. Native registration places only a minimal service dispatcher at `/userdata/roms/pygame/control-freak-launcher/control-freak.pygame` so EmulationStation's scanner can discover it. Otherwise the installer uses a dedicated root-owned local EmulationStation system and leaves both the shared Pygame gamelist and ROM launcher tree untouched. Immutable releases live below root-owned `/userdata/system/control-freak/app/releases`; an atomic `current.json` selects the active release.
 
 ```bash
-python3 deploy/install_batocera.py --source . --release-id 0.1.9 --channel stable
+python3 deploy/install_batocera.py --source . --release-id 0.1.10 --channel stable
 ```
 
 The scanner-visible launcher invokes `/userdata/system/services/control_freak launch` and contains no application code or trust metadata. The application, launcher, Control Freak library metadata, registration strategy, and root-owned service wrapper must pass strict validation. The platform-managed native Pygame gamelist may be platform-owned and group-writable, but must be a non-symlinked regular file that is not world-writable. Cryptographic verification starts in the service wrapper, which validates the selected registration strategy and signed runtime before executing it. The installer migrates the former `/userdata/roms/pygame/control-freak` and dedicated `controlfreak` layouts while preserving unrelated Pygame games and mutable play metadata.
+
+## Uninstall safety
+
+Both the controller UI and authenticated Web app require three distinct confirmations before uninstall starts: confirm uninstall intent, explicitly confirm either **keep configuration** or **remove everything**, then complete a final destructive-action challenge bound to that same choice. Back or cancel at any stage makes no system change. Keep configuration removes the app and registration but retains device configuration for reinstall; remove everything also removes Control Freak configuration, credentials, logs, and its managed Tailscale files without touching unrelated services or Tailscale installations.
+
+For native Pygame registration, uninstall transactionally removes the shared gamelist entry and then restarts EmulationStation before the launched app exits, so the replacement process can only scan the clean state and the old cached library cannot rewrite stale records. A failed refresh rolls the gamelist change back. If an older uninstall already left exactly the known former-native and current-native stale records while every managed target is absent, the installer can remove only that bounded duplicate with `python3 deploy/install_batocera.py --recover-stale-registration`; unrelated games and metadata are preserved, and ambiguous or live registrations are refused. A subsequent ordinary install performs the same narrowly bounded recovery when it proves the appliance is otherwise uninstalled.
 
 ## Updates
 

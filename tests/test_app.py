@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pygame
 
 import control_freak.app as app
-from control_freak.app import _apply_preferences_change, _apply_service_change, _apply_web_change, _check_update, _connection_type, _display_mode, _finish_update_check, _installed_version, _local_ipv4, _refresh_pairing, _show_release_notes, _start_update_check, _tailscale_ipv4
+from control_freak.app import _apply_preferences_change, _apply_service_change, _apply_web_change, _check_update, _connection_type, _display_mode, _finish_update_check, _installed_version, _local_ipv4, _refresh_pairing, _run_uninstall, _show_release_notes, _start_update_check, _tailscale_ipv4
 from control_freak.model import build_fixture_model
 
 
@@ -238,3 +238,19 @@ def test_authenticated_release_notes_open_in_overlay() -> None:
     assert _show_release_notes(model, "1.2.3", b"key", lambda *_args: "Signed notes") is True
     assert model.overlay_title == "What's new in 1.2.3"
     assert model.overlay_pages == [["Signed notes"]]
+
+
+def test_bound_local_uninstall_action_invokes_selected_mode_once() -> None:
+    for requested, purge in (("uninstall-keep", False), ("uninstall-all", True)):
+        model = build_fixture_model()
+        calls = []
+
+        def execute(command, **kwargs):
+            calls.append((command, kwargs))
+            return SimpleNamespace(returncode=0, stderr="")
+
+        assert _run_uninstall(model, requested, execute) is True
+        assert len(calls) == 1
+        assert ("--purge-data" in calls[0][0]) is purge
+        assert calls[0][0][-2:] == (["--uninstall", "--purge-data"] if purge else [str(app.USERDATA), "--uninstall"])
+        assert model.running is False

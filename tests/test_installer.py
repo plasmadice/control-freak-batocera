@@ -152,6 +152,19 @@ def test_uninstall_remove_everything_purges_inside_same_lifecycle(tmp_path: Path
     assert set(path.name for path in state.iterdir()) == {installer.LOCK_FILE}
 
 
+def test_uninstall_keep_configuration_retains_state_for_reinstall(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    state = tmp_path / installer.APP_PARENT_REL
+    (state / "user-setting.json").write_text("important")
+
+    uninstall(tmp_path, purge=False)
+
+    assert not (state / "app").exists()
+    assert (state / "user-setting.json").read_text() == "important"
+    install(tmp_path, source_root, "one", "stable")
+    assert (state / "user-setting.json").read_text() == "important"
+
+
 @pytest.mark.parametrize(("enabled", "running"), [(True, True), (False, True), (False, False)])
 def test_purge_failure_restores_data_and_prior_tailscale_state(tmp_path: Path, monkeypatch, enabled: bool, running: bool) -> None:
     state = tmp_path / installer.APP_PARENT_REL
@@ -2014,6 +2027,159 @@ def test_uninstall_removes_every_owned_registration_file(tmp_path: Path, source_
     uninstall(tmp_path)
     assert all(not path.exists() for path in paths)
     assert [game.findtext("name") for game in ET.parse(native).getroot().findall("game")] == ["Other"]
+
+
+def _stale_es_duplicate(data: bytes) -> bytes:
+    root = ET.fromstring(data)
+    current = next(game for game in root.findall("game") if game.findtext("path") == installer.PYGAME_GAME_PATH)
+    stale = ET.fromstring(ET.tostring(current))
+    path = stale.find("path")
+    assert path is not None
+    path.text = installer.STALE_APP_GAME_PATH
+    name = stale.find("name")
+    assert name is not None
+    name.tail = "\n"
+    root.append(stale)
+    ET.indent(root, space="\t")
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_native_uninstall_removes_registration_before_refreshing_es(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch, purge: bool,
+) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    events = []
+    refresh = installer._refresh_emulationstation
+    sync = installer._sync_pygame_gamelist
+    monkeypatch.setattr(installer, "_refresh_emulationstation", lambda root: events.append("refresh"))
+    monkeypatch.setattr(installer, "_sync_pygame_gamelist", lambda root, remove=False: events.append("remove" if remove else "add") or sync(root, remove))
+
+    uninstall(tmp_path, purge=purge)
+
+    assert events[:2] == ["remove", "refresh"]
+    monkeypatch.setattr(installer, "_refresh_emulationstation", refresh)
+
+
+def test_failed_es_refresh_rolls_back_uninstall_registration_and_runtime(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    pygame_gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    before = pygame_gamelist.read_bytes()
+    monkeypatch.setattr(
+        installer,
+        "_refresh_emulationstation",
+        lambda _root: (_ for _ in ()).throw(RuntimeError("refresh refused")),
+    )
+
+    with pytest.raises(RuntimeError, match="refresh refused"):
+        uninstall(tmp_path)
+
+    assert app(tmp_path).is_dir()
+    assert (tmp_path / installer.SERVICES_REL / installer.SERVICE_NAME).is_file()
+    assert pygame_gamelist.read_bytes() == before
+    assert [game.findtext("path") for game in ET.parse(pygame_gamelist).getroot().findall("game")] == [installer.PYGAME_GAME_PATH]
+
+
+def test_exact_post_uninstall_es_rewrite_is_recoverable_and_reinstall_succeeds(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    pygame_gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    tree = ET.parse(pygame_gamelist)
+    other = ET.SubElement(tree.getroot(), "game")
+    ET.SubElement(other, "path").text = "./unrelated.pygame"
+    ET.SubElement(other, "name").text = "Unrelated"
+    ET.SubElement(other, "playcount").text = "37"
+    tree.write(pygame_gamelist, encoding="utf-8", xml_declaration=True)
+    cached_by_es = _stale_es_duplicate(pygame_gamelist.read_bytes())
+
+    uninstall(tmp_path, purge=True)
+    # Model the observed late write from ES's pre-uninstall in-memory cache.
+    pygame_gamelist.write_bytes(cached_by_es)
+
+    assert installer.recover_stale_registration(tmp_path) == ["remove exact stale Control Freak Pygame registration duplicates"]
+    games = ET.parse(pygame_gamelist).getroot().findall("game")
+    assert [(game.findtext("path"), game.findtext("name"), game.findtext("playcount")) for game in games] == [
+        ("./unrelated.pygame", "Unrelated", "37")
+    ]
+    assert installer.recover_stale_registration(tmp_path) == []
+
+    install(tmp_path, source_root, "two", "stable")
+    assert current(tmp_path)["release_id"] == "two"
+    paths = [game.findtext("path") for game in ET.parse(pygame_gamelist).getroot().findall("game")]
+    assert paths == ["./unrelated.pygame", installer.PYGAME_GAME_PATH]
+
+
+def test_clean_reinstall_auto_recovers_only_exact_post_uninstall_duplicate(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    pygame_gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    cached_by_es = _stale_es_duplicate(pygame_gamelist.read_bytes())
+    uninstall(tmp_path, purge=False)
+    pygame_gamelist.write_bytes(cached_by_es)
+
+    install(tmp_path, source_root, "two", "stable")
+
+    assert current(tmp_path)["release_id"] == "two"
+    assert [game.findtext("path") for game in ET.parse(pygame_gamelist).getroot().findall("game")] == [installer.PYGAME_GAME_PATH]
+
+
+@pytest.mark.parametrize("condition", ["single", "metadata", "live-target"])
+def test_stale_registration_recovery_fails_closed(tmp_path: Path, source_root: Path, condition: str) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    pygame_gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    duplicate = _stale_es_duplicate(pygame_gamelist.read_bytes())
+    uninstall(tmp_path, purge=False)
+    pygame_gamelist.write_bytes(duplicate)
+    if condition == "single":
+        tree = ET.parse(pygame_gamelist)
+        root = tree.getroot()
+        root.remove(next(game for game in root.findall("game") if game.findtext("path") == installer.STALE_APP_GAME_PATH))
+        tree.write(pygame_gamelist, encoding="utf-8", xml_declaration=True)
+    elif condition == "metadata":
+        tree = ET.parse(pygame_gamelist)
+        game = next(game for game in tree.getroot().findall("game") if game.findtext("path") == installer.STALE_APP_GAME_PATH)
+        name = game.find("name")
+        assert name is not None
+        name.text = "Not Control Freak"
+        tree.write(pygame_gamelist, encoding="utf-8", xml_declaration=True)
+    else:
+        target = tmp_path / installer.NATIVE_LAUNCHER_REL
+        target.parent.mkdir(parents=True)
+        target.write_text("live")
+
+    before = pygame_gamelist.read_bytes()
+    if condition == "live-target":
+        assert installer.recover_stale_registration(tmp_path) == []
+    else:
+        with pytest.raises(RuntimeError, match="exact known duplicate|non-owned"):
+            installer.recover_stale_registration(tmp_path)
+    assert pygame_gamelist.read_bytes() == before
+
+
+def test_emulationstation_refresh_proves_cached_process_exited_and_rejects_failure(tmp_path: Path) -> None:
+    commands = []
+    process_root = tmp_path / "proc"
+    executable = process_root / "123/exe"
+    executable.parent.mkdir(parents=True)
+    executable.symlink_to(installer.EMULATIONSTATION)
+
+    def restart(command, **kwargs):
+        commands.append((command, kwargs))
+        executable.unlink()
+        return SimpleNamespace(returncode=0)
+
+    installer._refresh_emulationstation(Path("/userdata"), run=restart, process_root=process_root, sleep=lambda _seconds: None)
+    assert [item[0] for item in commands] == [[installer.ES_SWISSKNIFE, "--restart"]]
+    installer._refresh_emulationstation(Path("/userdata"), run=lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError), process_root=process_root)
+
+    executable.symlink_to(installer.EMULATIONSTATION)
+    with pytest.raises(RuntimeError, match="restart EmulationStation"):
+        installer._refresh_emulationstation(
+            Path("/userdata"),
+            run=lambda *_args, **_kwargs: SimpleNamespace(returncode=2),
+            process_root=process_root,
+            sleep=lambda _seconds: None,
+        )
 
 
 def test_library_contains_no_executable_files(tmp_path: Path, source_root: Path) -> None:

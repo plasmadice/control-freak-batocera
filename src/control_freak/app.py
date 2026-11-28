@@ -93,6 +93,24 @@ def _apply_service_change(model, before: bool, after: bool, configure=set_servic
     return True
 
 
+def _run_uninstall(model, requested: str, execute=subprocess.run) -> bool:
+    if requested not in {"uninstall-keep", "uninstall-all"}:
+        raise ValueError("invalid uninstall action")
+    command = ["/usr/bin/python3", str(INSTALLER), "--root", str(USERDATA), "--uninstall"]
+    if requested == "uninstall-all":
+        command.append("--purge-data")
+    try:
+        result = execute(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300, check=False)
+        if result.returncode:
+            detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "installer refused the request"
+            raise RuntimeError(detail[:240])
+        model.running = False
+        return True
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        model.row(requested).description = f"Uninstall failed safely: {exc}"
+        return False
+
+
 def _check_update(model, installed: str, public_key: bytes, check=check_for_update) -> dict | None:
     row = model.row("check-updates")
     try:
@@ -414,18 +432,8 @@ def run(windowed: bool = False) -> None:
                     model.sync_web(True, state["tailscale"], state["running"], state.get("pairing_token", model.web_token), state["pin"])
                 except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
                     model.row("web-pin-reset").description = f"PIN reset failed safely: {exc}"
-            elif requested in {"uninstall-keep", "uninstall-all"} and confirmation_before:
-                command = ["/usr/bin/python3", str(INSTALLER), "--root", str(USERDATA), "--uninstall"]
-                if requested == "uninstall-all":
-                    command.append("--purge-data")
-                try:
-                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300, check=False)
-                    if result.returncode:
-                        detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "installer refused the request"
-                        raise RuntimeError(detail[:240])
-                    model.running = False
-                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                    model.row(requested).description = f"Uninstall failed safely: {exc}"
+            elif requested in {"uninstall-keep", "uninstall-all"}:
+                _run_uninstall(model, requested)
 
         if pending_update_check is not None and pending_update_check.done():
             pending_update = _finish_update_check(model, pending_update_check)

@@ -34,6 +34,7 @@ LIBRARY_REL = Path("system/control-freak/library")
 OVERLAY_REL = Path("system/configs/emulationstation/es_systems_control_freak.cfg")
 GAME_PATH = "./Control Freak.controlfreak"
 PYGAME_GAME_PATH = "./control-freak-launcher/control-freak.pygame"
+STALE_APP_GAME_PATH = "../../system/control-freak/app/control-freak.pygame"
 LEGACY_APP_GAME_PATH = "./control-freak/control-freak.pygame"
 LEGACY_GAME_PATH = "../../system/services/control_freak.pygame"
 RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -62,6 +63,8 @@ STATIC_MODES = {
 }
 V6_STATIC_MODES = {name: STATIC_MODES[name] for name in V6_STATIC_FILES}
 LEGACY_LAUNCHER = "control-freak.pygame"
+ES_SWISSKNIFE = "/usr/bin/batocera-es-swissknife"
+EMULATIONSTATION = "/usr/bin/emulationstation"
 LEGACY_STATIC_FILES = (LEGACY_LAUNCHER, *V6_STATIC_FILES)
 LEGACY_STATIC_MODES = {LEGACY_LAUNCHER: 0o755, **V6_STATIC_MODES}
 ROOT_MANIFEST = "install-manifest.json"
@@ -1364,6 +1367,155 @@ def gamelist_bytes(data: bytes | None, release_id: str, remove: bool = False, *,
     return prefix + ET.tostring(root, encoding="utf-8") + suffix
 
 
+def _owned_pygame_entry(game: ET.Element, path: str) -> bool:
+    fixed = {
+        "path": path,
+        "name": "Control Freak",
+        "desc": "Controller-first settings and management for Batocera.",
+        "genre": "Utility",
+        "image": "../../system/control-freak/app/image.png",
+        "developer": "Haku",
+        "publisher": "Haku",
+        "players": "1",
+    }
+    fields: dict[str, str | None] = {}
+    if game.attrib or (game.text or "").strip() or (game.tail or "").strip():
+        return False
+    for child in game:
+        if not isinstance(child.tag, str) or child.tag in fields or child.attrib or len(child) or (child.tail or "").strip():
+            return False
+        fields[child.tag] = child.text
+    return all(fields.get(name) == value for name, value in fixed.items()) and set(fields) <= set(fixed) | {"playcount", "lastplayed", "gametime", "lang"}
+
+
+def stale_registration_bytes(data: bytes) -> bytes:
+    """Remove only the exact native + former-native records recreated by stale ES state."""
+    prefix, document, suffix = _document_parts(data)
+    prefix, document_text, suffix = _normalize_xml_parts(prefix, document, suffix)
+    try:
+        root = ET.fromstring(document_text, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+    except ET.ParseError as exc:
+        raise RuntimeError("Cannot safely edit gamelist.xml") from exc
+    if root.tag != "gameList":
+        raise RuntimeError("Unexpected gamelist.xml root")
+    known = {PYGAME_GAME_PATH, STALE_APP_GAME_PATH}
+    matches = [game for game in root.findall("game") if game.findtext("path") in known]
+    paths = [game.findtext("path") for game in matches]
+    if len(matches) != 2 or set(paths) != known or any(paths.count(path) != 1 for path in known):
+        raise RuntimeError("Stale registration recovery requires the exact known duplicate")
+    if any(not _owned_pygame_entry(game, str(game.findtext("path"))) for game in matches):
+        raise RuntimeError("Refusing non-owned stale Control Freak registration")
+    for game in matches:
+        root.remove(game)
+    ET.indent(root, space="\t")
+    return prefix + ET.tostring(root, encoding="utf-8") + suffix
+
+
+def _uninstalled_registration_targets_absent(root: Path) -> bool:
+    targets = (
+        root / APP_REL,
+        root / LEGACY_APP_REL,
+        root / SERVICES_REL / SERVICE_NAME,
+        root / NATIVE_LAUNCHER_REL,
+        root / OVERLAY_REL,
+        root / LIBRARY_REL,
+    )
+    if not all(not target.exists() and not target.is_symlink() for target in targets):
+        return False
+    state = root / APP_PARENT_REL
+    try:
+        names = os.listdir(state)
+    except FileNotFoundError:
+        return False
+    return not any(
+        name in {UNINSTALL_INTENT, UNINSTALL_JOURNAL, PURGE_JOURNAL, LIFECYCLE_JOURNAL}
+        or QUARANTINE.fullmatch(name)
+        for name in names
+    )
+
+
+def _recover_stale_registration_locked(root: Path, *, dry_run: bool = False, strict: bool = False) -> bool:
+    if not _uninstalled_registration_targets_absent(root):
+        return False
+    pygame = root / LEGACY_APP_PARENT_REL
+    if not pygame.exists() and not pygame.is_symlink():
+        return False
+    pygame_fd = _open_shared_pygame_dir(pygame)
+    try:
+        data, mode, info = _gamelist_state(pygame_fd)
+        if data is None or info is None:
+            return False
+        try:
+            parsed = ET.fromstring(data)
+        except ET.ParseError as exc:
+            if strict:
+                raise RuntimeError("Cannot safely edit gamelist.xml") from exc
+            return False
+        matches = [game for game in parsed.findall("game") if game.findtext("path") in {PYGAME_GAME_PATH, STALE_APP_GAME_PATH}]
+        if len(matches) != 2 or {game.findtext("path") for game in matches} != {PYGAME_GAME_PATH, STALE_APP_GAME_PATH}:
+            if strict and matches:
+                raise RuntimeError("Stale registration recovery requires the exact known duplicate")
+            return False
+        try:
+            replacement = stale_registration_bytes(data)
+        except RuntimeError:
+            if strict:
+                raise
+            return False
+        if not dry_run:
+            _replace_gamelist(pygame_fd, info, data, replacement, mode)
+        return True
+    finally:
+        os.close(pygame_fd)
+
+
+def recover_stale_registration(userdata: Path, dry_run: bool = False) -> list[str]:
+    root = _safe_root(userdata)
+    _prepare_state_directory(root)
+    state_fd = _open_dir(root / APP_PARENT_REL)
+    lock_fd = _lifecycle_lock(state_fd)
+    try:
+        recovered = _recover_stale_registration_locked(root, dry_run=dry_run, strict=True)
+        return ["remove exact stale Control Freak Pygame registration duplicates"] if recovered else []
+    finally:
+        os.close(lock_fd)
+        os.close(state_fd)
+
+
+def _emulationstation_pids(process_root: Path = Path("/proc")) -> set[int]:
+    result = set()
+    try:
+        entries = list(process_root.iterdir())
+    except OSError as exc:
+        raise RuntimeError("Unable to inspect EmulationStation processes") from exc
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            executable = os.readlink(entry / "exe")
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+        if executable == EMULATIONSTATION:
+            result.add(int(entry.name))
+    return result
+
+
+def _refresh_emulationstation(root: Path, run=subprocess.run, process_root: Path = Path("/proc"), sleep=time.sleep) -> None:
+    if root != Path("/userdata"):
+        return
+    running = _emulationstation_pids(process_root)
+    if not running:
+        return
+    result = run([ES_SWISSKNIFE, "--restart"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+    if result.returncode:
+        raise RuntimeError("Unable to restart EmulationStation before unregistering Control Freak")
+    for _attempt in range(40):
+        if not running & _emulationstation_pids(process_root):
+            return
+        sleep(0.05)
+    raise RuntimeError("EmulationStation did not discard its cached registration")
+
+
 def _gamelist_state(pygame_fd: int) -> tuple[bytes | None, int, os.stat_result | None]:
     try:
         data, info = _read_at(pygame_fd, "gamelist.xml")
@@ -2086,6 +2238,7 @@ def _roll_forward_uninstall(root: Path, pygame_fd: int, services_fd: int) -> Non
         strategy = manifest.get("registration_strategy", "native" if manifest["version"] == 7 else "local")
         if strategy == "native":
             _sync_pygame_gamelist(root, remove=True)
+            _refresh_emulationstation(root)
         if manifest["version"] in {6, 7, 8, 9}:
             _remove_registration(root, manifest["registration"], allow_absent=True)
     shutil.rmtree(Path(quarantine), dir_fd=pygame_fd)
@@ -2318,6 +2471,8 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
     application_staging: Path | None = None
     try:
         _recover_purge_locked(root, pygame_fd, services_fd)
+        if not app.exists() and not app.is_symlink():
+            _recover_stale_registration_locked(root)
         strategy = _registration_strategy(root, app)
         native_pygame = root / LEGACY_APP_PARENT_REL
         if strategy == "native" and (native_pygame.exists() or native_pygame.is_symlink()):
@@ -2863,6 +3018,7 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
             strategy = manifest.get("registration_strategy", "native" if manifest["version"] == 7 else "local")
             if strategy == "native":
                 pygame_unregistered = _sync_pygame_gamelist(root, remove=True)
+                _refresh_emulationstation(root)
         except BaseException:
             if service_removed:
                 assert services_fd is not None
@@ -3216,11 +3372,12 @@ def main() -> None:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--recover-stale-registration", action="store_true", help="remove only the exact known post-uninstall stale Pygame duplicate")
     parser.add_argument("--purge-data", action="store_true", help="with --uninstall, also remove all Control Freak configuration")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--rollback-info", action="store_true")
     args = parser.parse_args()
-    if sum((args.uninstall, args.rollback, args.rollback_info)) > 1:
+    if sum((args.uninstall, args.rollback, args.rollback_info, args.recover_stale_registration)) > 1:
         parser.error("choose only one lifecycle action")
     if args.purge_data and not args.uninstall:
         parser.error("--purge-data requires --uninstall")
@@ -3231,6 +3388,8 @@ def main() -> None:
         operations = rollback(args.root)
     elif args.uninstall:
         operations = uninstall(args.root, args.dry_run, purge=args.purge_data)
+    elif args.recover_stale_registration:
+        operations = recover_stale_registration(args.root, args.dry_run)
     else:
         if not args.release_id:
             parser.error("--release-id is required for install")
