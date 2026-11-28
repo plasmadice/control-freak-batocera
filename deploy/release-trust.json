@@ -3,12 +3,12 @@
     {
       "mode": 420,
       "path": "control_freak/__init__.py",
-      "sha256": "a7b30db42f7819e2be70219eac30e486ef308c05fa8faa560a3b376292eab1d0"
+      "sha256": "397677ce56abeabcf927e96070bcea6135ffb06fc6fe78095ae6bd12df9b02c9"
     },
     {
       "mode": 420,
       "path": "control_freak/app.py",
-      "sha256": "760a8f1e597c538de9cba0b77e7ba831d3557f2b1817eb6b54e1d2a7479a9caa"
+      "sha256": "04f5e863e5da7dc6bfafe633c1c0c9cb291cc3f2bf7e4a9fcad3077f2a3f062d"
     },
     {
       "mode": 420,
@@ -33,12 +33,12 @@
     {
       "mode": 420,
       "path": "control_freak/input.py",
-      "sha256": "11d8183158bc10b2a5f79251cfda7fe0d1930c3ff89eb543094d515dfeb3ac85"
+      "sha256": "5d08c2e8e0780367c3517b127cd82e39e78dd4baa2af1c049971713df666ef9a"
     },
     {
       "mode": 420,
       "path": "control_freak/model.py",
-      "sha256": "7bcaec77dc9cba01b7bfb20159b3ad5a5f8e62724dffdc927f803a7325cabb36"
+      "sha256": "d179bd110c5907120754f3714048e54022beef6b95e1518c56c0a12f63fdcc9a"
     },
     {
       "mode": 420,
@@ -73,7 +73,7 @@
     {
       "mode": 420,
       "path": "control_freak/ui.py",
-      "sha256": "ccb9a64e35a9d5be9fb9986f7d279259e17656d2dc4ba4800ecefcb7b52bdc1b"
+      "sha256": "132f0ca9f0ddd838116e240f22c67be50166231c01991b844cd8d2642b4c381a"
     },
     {
       "mode": 420,
@@ -83,7 +83,7 @@
     {
       "mode": 420,
       "path": "control_freak/web.py",
-      "sha256": "d17ee277207371e6fbdb5a3c02cf4dac3c51dbda08f8e25a33d1a39eb686780e"
+      "sha256": "35e8ced115c5e59b617fe73549e5dd274fe2dec7a483c180a1a2cd403a2218a0"
     }
   ],
   "service": {
@@ -139,7 +139,7 @@
     {
       "mode": 420,
       "path": "deploy/install_batocera.py",
-      "sha256": "1d87fd703e1e49a344409b25581bf641f27c9cd04f556850aa1eaef7909a4ad7"
+      "sha256": "6f1de35799d4d815299298829639a9bcee9a45b303f34ed9b753c1a5876de4d0"
     },
     {
       "mode": 420,
