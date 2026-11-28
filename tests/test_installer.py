@@ -3435,6 +3435,108 @@ def test_authenticated_update_replaces_managed_registration_image(
     assert not old_image.exists()
 
 
+@pytest.mark.parametrize("local_registration", [False, True])
+def test_image_update_recovers_crash_immediately_after_lifecycle_journal(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch, local_registration: bool,
+) -> None:
+    if local_registration:
+        monkeypatch.setattr(
+            installer,
+            "_exchange_paths_at",
+            lambda *_args: (_ for _ in ()).throw(OSError(errno.EINVAL, "unsupported")),
+        )
+    private = resign_source(source_root)
+    predecessor = copied_source(tmp_path / "0.1.8", source_root)
+    (predecessor / "assets/control-freak-image.png").write_bytes(b"authenticated 0.1.8 predecessor image")
+    resign_source(predecessor, private)
+    install(tmp_path, predecessor, "0.1.8", "stable")
+    application = app(tmp_path)
+    stable_before = (application / "image.png").read_bytes()
+    registration_image = tmp_path / installer.LIBRARY_REL / "images/control-freak.png"
+    registration_before = registration_image.read_bytes()
+    real_atomic_write = installer._atomic_write_at
+
+    def interrupt(directory_fd: int, name: str, data: bytes, mode: int) -> None:
+        real_atomic_write(directory_fd, name, data, mode)
+        if name == installer.LIFECYCLE_JOURNAL:
+            raise KeyboardInterrupt("post-journal boundary")
+
+    monkeypatch.setattr(installer, "_atomic_write_at", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="post-journal boundary"):
+        install(tmp_path, source_root, "0.1.9", "stable")
+    assert (application / installer.LIFECYCLE_JOURNAL).is_file()
+    assert (application / "image.png").read_bytes() == stable_before
+    assert registration_image.read_bytes() == registration_before
+    assert current(tmp_path)["release_id"] == "0.1.8"
+
+    monkeypatch.setattr(installer, "_atomic_write_at", real_atomic_write)
+    install(tmp_path, source_root, "0.1.9", "stable")
+    expected = installer.checksum(source_root / "assets/control-freak-image.png")
+    assert installer.checksum(application / "image.png") == expected
+    assert installer.checksum(registration_image) == expected
+    assert current(tmp_path)["release_id"] == "0.1.9"
+    assert not (application / installer.LIFECYCLE_JOURNAL).exists()
+
+
+def test_stable_file_update_recovers_crash_immediately_after_lifecycle_journal(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    application = app(tmp_path)
+    before = (application / "logo-proposal-1.png").read_bytes()
+    source = copied_source(tmp_path / "changed-logo", source_root)
+    replacement = b"new signed stable logo"
+    (source / "assets/control-freak-logo-1.png").write_bytes(replacement)
+    resign_source(source, private)
+    real_atomic_write = installer._atomic_write_at
+
+    def interrupt(directory_fd: int, name: str, data: bytes, mode: int) -> None:
+        real_atomic_write(directory_fd, name, data, mode)
+        if name == installer.LIFECYCLE_JOURNAL:
+            raise KeyboardInterrupt("post-journal boundary")
+
+    monkeypatch.setattr(installer, "_atomic_write_at", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="post-journal boundary"):
+        install(tmp_path, source, "two", "stable")
+    assert (application / installer.LIFECYCLE_JOURNAL).is_file()
+    assert (application / "logo-proposal-1.png").read_bytes() == before
+
+    monkeypatch.setattr(installer, "_atomic_write_at", real_atomic_write)
+    install(tmp_path, source, "two", "stable")
+    assert (application / "logo-proposal-1.png").read_bytes() == replacement
+    assert current(tmp_path)["release_id"] == "two"
+    assert not (application / installer.LIFECYCLE_JOURNAL).exists()
+
+
+def test_post_journal_recovery_rejects_unrelated_stable_state(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = resign_source(source_root)
+    install(tmp_path, source_root, "one", "stable")
+    source = copied_source(tmp_path / "changed-image", source_root)
+    (source / "assets/control-freak-image.png").write_bytes(b"new signed registration image")
+    resign_source(source, private)
+    real_atomic_write = installer._atomic_write_at
+
+    def interrupt(directory_fd: int, name: str, data: bytes, mode: int) -> None:
+        real_atomic_write(directory_fd, name, data, mode)
+        if name == installer.LIFECYCLE_JOURNAL:
+            raise KeyboardInterrupt("post-journal boundary")
+
+    monkeypatch.setattr(installer, "_atomic_write_at", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="post-journal boundary"):
+        install(tmp_path, source, "two", "stable")
+    application = app(tmp_path)
+    (application / "image.png").write_bytes(b"neither authenticated endpoint")
+
+    monkeypatch.setattr(installer, "_atomic_write_at", real_atomic_write)
+    with pytest.raises(RuntimeError, match="Modified stable file: image.png"):
+        install(tmp_path, source, "two", "stable")
+    assert (application / installer.LIFECYCLE_JOURNAL).is_file()
+    assert current(tmp_path)["release_id"] == "one"
+
+
 def test_changed_registration_image_rejects_live_drift_before_publish(
     tmp_path: Path, source_root: Path
 ) -> None:

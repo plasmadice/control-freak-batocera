@@ -2147,6 +2147,28 @@ def _recover_lifecycle(app: Path, services_fd: int | None) -> None:
     if service_hash is not None and service_hash not in allowed_services:
         raise RuntimeError("Modified service file")
 
+    before_service = before.get("service")
+    before_registration = before.get("registration")
+    if (
+        current == before
+        and static == before["static"]
+        and isinstance(before_service, dict)
+        and service_hash == before_service["sha256"]
+        and isinstance(before_registration, dict)
+    ):
+        try:
+            _validate_registration(app.parents[2], before_registration)
+        except RuntimeError:
+            pass
+        else:
+            app_fd = _open_dir(app)
+            try:
+                os.unlink(LIFECYCLE_JOURNAL, dir_fd=app_fd)
+                os.fsync(app_fd)
+            finally:
+                os.close(app_fd)
+            return
+
     registration = after.get("registration")
     strategy = after.get("registration_strategy")
     if service_hash is None or set(static) != set(STATIC_FILES) or not isinstance(registration, dict) or strategy not in {"native", "local"}:
