@@ -63,7 +63,7 @@
     {
       "mode": 420,
       "path": "control_freak/tailscale.py",
-      "sha256": "da4be085561e0d588d018076464f5d18fcbe8e3d7411abcc0318c9998f07d17e"
+      "sha256": "19f7726672d507dacfa7bed99b085dc32fc7a2ccd36623322ac01c11205c0462"
     },
     {
       "mode": 420,
@@ -83,7 +83,7 @@
     {
       "mode": 420,
       "path": "control_freak/web.py",
-      "sha256": "ccfaf9df5c9c32e9b87b53c6d24445e146fdaed12c7464cf47363dc172b35e41"
+      "sha256": "d17ee277207371e6fbdb5a3c02cf4dac3c51dbda08f8e25a33d1a39eb686780e"
     }
   ],
   "service": {
