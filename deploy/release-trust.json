@@ -8,7 +8,7 @@
     {
       "mode": 420,
       "path": "control_freak/app.py",
-      "sha256": "6c6b3b5f44e5431fb659c84382ef7edf540082c5cbfe4b7aedfc9b4888d50c8c"
+      "sha256": "760a8f1e597c538de9cba0b77e7ba831d3557f2b1817eb6b54e1d2a7479a9caa"
     },
     {
       "mode": 420,
@@ -38,7 +38,7 @@
     {
       "mode": 420,
       "path": "control_freak/model.py",
-      "sha256": "759831993384ee82892e4597e990b13c3f27450196913a6fd2d82bdb0ea17b4d"
+      "sha256": "7bcaec77dc9cba01b7bfb20159b3ad5a5f8e62724dffdc927f803a7325cabb36"
     },
     {
       "mode": 420,
@@ -48,7 +48,7 @@
     {
       "mode": 420,
       "path": "control_freak/runtime.py",
-      "sha256": "716824af97bce7ed202a791e40d688b238dff65689e5f11b7c86c1eba027bdaa"
+      "sha256": "34b13b63e8c7939f70c695092a64446569d70c6a5397777cf08a457ca3fc75c3"
     },
     {
       "mode": 420,
@@ -59,6 +59,11 @@
       "mode": 420,
       "path": "control_freak/stateio.py",
       "sha256": "f7b668b23b40c07dc76566985acc824edfbb53d4372de057a1d94cb05f040607"
+    },
+    {
+      "mode": 420,
+      "path": "control_freak/tailscale.py",
+      "sha256": "da4be085561e0d588d018076464f5d18fcbe8e3d7411abcc0318c9998f07d17e"
     },
     {
       "mode": 420,
@@ -73,12 +78,12 @@
     {
       "mode": 420,
       "path": "control_freak/updates.py",
-      "sha256": "ddd1af8a8807cf8da17835b5dfe960f163a3ca1e1eab1dc064d17a79696a800c"
+      "sha256": "17bf3c0ab136bdf5fca36a1e0c473e12d3df93afb6bff62a0e3e47ac6ee3ae70"
     },
     {
       "mode": 420,
       "path": "control_freak/web.py",
-      "sha256": "e647effe43652584b33a7577ddbfd98ce5796061e54f6ddca000ebefac7ac582"
+      "sha256": "ccfaf9df5c9c32e9b87b53c6d24445e146fdaed12c7464cf47363dc172b35e41"
     }
   ],
   "service": {
@@ -89,37 +94,37 @@
     {
       "mode": 420,
       "path": "assets/control-freak-image.png",
-      "sha256": "b81e50accf6788974ec85eb80a589f5464b0c11da79897e06b5954f2a5707231"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-1.png",
-      "sha256": "b81e50accf6788974ec85eb80a589f5464b0c11da79897e06b5954f2a5707231"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-2.png",
-      "sha256": "3abbca0979e9504a06bb79c38b7cb5da4e81e98c6c2d2b2c7e68f215b1d5c4e4"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-3.png",
-      "sha256": "a62543c959e93a3ae8d28d4b3cd1972be242bf3f55afb46de9e2cc08360e0f01"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-4.png",
-      "sha256": "ba6e5ba8ab5e09c25aa79dd5c534fb87fe00534e54586a907f5b3e48ee15ef27"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-5.png",
-      "sha256": "c137924cb123c0e9d4d45875fac8d2f9bfb2fe69df0edb2731c48df0dcdce0c8"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 420,
       "path": "assets/control-freak-logo-6.png",
-      "sha256": "dbe011d00a042a43c69e1d0d0f51f279db3f8e9fb577759f4c4823af36a86bf9"
+      "sha256": "bc069e8f76fc3553a506763fa03d8ac8e28bc0cf3aa6f46b0078ef3887868e23"
     },
     {
       "mode": 493,
@@ -134,7 +139,7 @@
     {
       "mode": 420,
       "path": "deploy/install_batocera.py",
-      "sha256": "87c0bf1c3a8efca4a0994aec6c1a408315176f17985e71f8e94f96b260256100"
+      "sha256": "ece47cc57b466f8f7de6090f055986ff98b584f8b4c5411fc5e7b86f6f0629d8"
     },
     {
       "mode": 420,
