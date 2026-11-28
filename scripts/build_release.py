@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tomllib
 import zipfile
 
 ARTIFACT = "control-freak-release.zip"
@@ -92,6 +93,30 @@ def _tailscale_provenance(data: bytes) -> dict:
     if not isinstance(version, str) or not RELEASE_ID.fullmatch(version) or not isinstance(archives, dict) or set(archives) != {"amd64", "arm64", "arm"} or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in archives.values()):
         raise RuntimeError("invalid pinned Tailscale provenance policy")
     return {"policy": "signed-source-pinned-version-and-architecture-sha256", "version": version, "archives": archives}
+
+
+def _release_version(project_data: bytes, runtime_data: bytes) -> str:
+    try:
+        project = tomllib.loads(project_data.decode("utf-8"))
+        project_version = project["project"]["version"]
+        module = ast.parse(runtime_data.decode("utf-8"))
+        runtime_versions = [
+            ast.literal_eval(node.value)
+            for node in module.body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "__version__"
+        ]
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError, SyntaxError) as exc:
+        raise RuntimeError("invalid project/runtime release version") from exc
+    if (
+        not isinstance(project_version, str)
+        or not RELEASE_ID.fullmatch(project_version)
+        or runtime_versions != [project_version]
+    ):
+        raise RuntimeError("project and runtime release versions do not agree")
+    return project_version
 
 
 def _directory_identity(info: os.stat_result) -> tuple[int, int]:
@@ -255,8 +280,11 @@ def build_release(source: Path, output: Path, release_id: str, channel: str, bat
     for path in paths:
         relative = path.relative_to(source).as_posix()
         snapshot[relative] = _tree_blob(source, source_tree, relative)
+    project_data = _tree_blob(source, source_tree, "pyproject.toml")
     if _source_tree(source) != source_tree:
         raise RuntimeError("release source changed while snapshotting")
+    if release_id != _release_version(project_data, snapshot["src/control_freak/__init__.py"]):
+        raise ValueError("release_id must match the project and runtime version")
     tailscale = _tailscale_provenance(snapshot["src/control_freak/tailscale.py"])
     trust = snapshot["deploy/release-trust.json"]
     output = output.absolute()

@@ -13,15 +13,17 @@ from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
+CURRENT_RELEASE = "0.1.9"
+
 
 def test_project_and_runtime_versions_match_release() -> None:
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
 
-    assert project["project"]["version"] == "0.1.8"
-    assert __version__ == "0.1.8"
+    assert project["project"]["version"] == CURRENT_RELEASE
+    assert __version__ == CURRENT_RELEASE
 
 
-def release_source(tmp_path: Path, *, git: bool = True) -> Path:
+def release_source(tmp_path: Path, *, git: bool = True, version: str = "1.2.3", runtime_version: str | None = None) -> Path:
     source = tmp_path / "source"
     (source / "deploy").mkdir(parents=True)
     (source / "assets").mkdir()
@@ -51,6 +53,8 @@ def release_source(tmp_path: Path, *, git: bool = True) -> Path:
         'PINNED_VERSION = "1.2.3"\n'
         f'PINNED_SHA256 = {{"amd64": {"a" * 64!r}, "arm64": {"b" * 64!r}, "arm": {"c" * 64!r}}}\n'
     )
+    (source / "src/control_freak/__init__.py").write_text(f'__version__ = {runtime_version or version!r}\n')
+    (source / "pyproject.toml").write_text(f'[project]\nname = "control-freak"\nversion = {version!r}\n')
     if git:
         (source / ".gitignore").write_text("__pycache__/\n*.pyc\n")
         subprocess.run(["git", "init", "-q", str(source)], check=True)
@@ -62,16 +66,17 @@ def release_source(tmp_path: Path, *, git: bool = True) -> Path:
 
 
 def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(tmp_path: Path) -> None:
-    source = release_source(tmp_path)
+    source = release_source(tmp_path, version=CURRENT_RELEASE)
 
-    first = build_release(source, tmp_path / "one", "1.2.3", "stable", ["43", "44"], 9, "Notes")
-    second = build_release(source, tmp_path / "two", "1.2.3", "stable", ["43", "44"], 9, "Notes")
+    first = build_release(source, tmp_path / "one", CURRENT_RELEASE, "stable", ["43", "44"], 10, "Notes")
+    second = build_release(source, tmp_path / "two", CURRENT_RELEASE, "stable", ["43", "44"], 10, "Notes")
 
     assert first[0].read_bytes() == second[0].read_bytes()
     assert first[1].read_bytes() == second[1].read_bytes()
     value = json.loads(first[1].read_text())
     assert value["version"] == 2
-    assert value["sequence"] == 9
+    assert value["release_id"] == CURRENT_RELEASE
+    assert value["sequence"] == 10
     assert value["runtime"]["trust_sha256"]
     assert len(value["runtime"]["source_tree"]) == 40
     assert value["runtime"]["tailscale"] == {
@@ -88,6 +93,16 @@ def test_release_builder_is_deterministic_and_emits_signable_canonical_metadata(
         tailscale_source = archive.read("control-freak-release/src/control_freak/tailscale.py")
     assert value["runtime"]["trust_sha256"] == hashlib.sha256(trust).hexdigest()
     assert value["runtime"]["tailscale"] == release_builder._tailscale_provenance(tailscale_source)
+
+
+def test_release_builder_requires_matching_outer_project_and_runtime_versions(tmp_path: Path) -> None:
+    source = release_source(tmp_path / "outer")
+    with pytest.raises(ValueError, match="release_id must match"):
+        build_release(source, tmp_path / "outer-output", CURRENT_RELEASE, "stable", ["43"], 10, "Notes")
+
+    inconsistent = release_source(tmp_path / "runtime", version=CURRENT_RELEASE, runtime_version="0.1.8")
+    with pytest.raises(RuntimeError, match="do not agree"):
+        build_release(inconsistent, tmp_path / "runtime-output", CURRENT_RELEASE, "stable", ["43"], 10, "Notes")
 
 
 def test_release_builder_rejects_unexpected_package_file(tmp_path: Path) -> None:
