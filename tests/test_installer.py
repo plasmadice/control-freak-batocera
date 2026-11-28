@@ -2251,6 +2251,187 @@ def _post_uninstall_stale_registration(tmp_path: Path, source_root: Path) -> tup
     return gamelist, duplicate
 
 
+def _simulate_platform_owned_roms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, mode: int = 0o2770,
+) -> tuple[Path, list[tuple[int, int, int]]]:
+    roms = tmp_path / "roms"
+    roms.chmod(mode)
+    real_fstat = installer.os.fstat
+    observed: list[tuple[int, int, int]] = []
+
+    def platform_fstat(fd: int):
+        info = real_fstat(fd)
+        try:
+            opened = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:
+            return info
+        if opened != roms:
+            return info
+        fields = list(info)
+        fields[4] = 977
+        fields[5] = 988
+        platform_info = os.stat_result(fields)
+        observed.append((platform_info.st_uid, platform_info.st_gid, platform_info.st_mode & 0o7777))
+        return platform_info
+
+    monkeypatch.setattr(installer.os, "fstat", platform_fstat)
+    return roms, observed
+
+
+def test_stale_registration_recovery_accepts_platform_owned_setgid_roms_parent(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gamelist, _before = _post_uninstall_stale_registration(tmp_path, source_root)
+    roms, observed = _simulate_platform_owned_roms(tmp_path, monkeypatch)
+
+    assert roms.stat().st_mode & 0o7777 == 0o2770
+    assert installer.recover_stale_registration(tmp_path) == [
+        "remove exact stale Control Freak Pygame registration duplicates"
+    ]
+    assert observed and set(observed) == {(977, 988, 0o2770)}
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert not any(
+        game.findtext("path") in {installer.PYGAME_GAME_PATH, installer.STALE_APP_GAME_PATH}
+        for game in ET.parse(gamelist).getroot().findall("game")
+    )
+
+
+def test_stale_registration_recovery_refuses_world_writable_roms_parent(
+    tmp_path: Path, source_root: Path,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    (tmp_path / "roms").chmod(0o2777)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "file"])
+def test_stale_registration_recovery_refuses_unverifiable_roms_parent(
+    tmp_path: Path, source_root: Path, replacement: str,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    roms = tmp_path / "roms"
+    held = tmp_path / "held-roms"
+    roms.rename(held)
+    held_gamelist = held / gamelist.relative_to(roms)
+    if replacement == "symlink":
+        roms.symlink_to(held, target_is_directory=True)
+    else:
+        roms.write_text("not a directory")
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert held_gamelist.read_bytes() == before
+
+
+def test_stale_registration_recovery_refuses_changed_roms_identity(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    real_stat = installer.os.stat
+    changed = False
+
+    def changed_stat(path, *args, **kwargs):
+        nonlocal changed
+        result = real_stat(path, *args, **kwargs)
+        if not changed and path == "roms" and kwargs.get("dir_fd") is not None:
+            changed = True
+            fields = list(result)
+            fields[1] += 1
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(installer.os, "stat", changed_stat)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert changed is True
+    assert gamelist.read_bytes() == before
+
+
+def test_stale_registration_recovery_binds_absence_proof_to_exact_pygame_directory(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    pygame = gamelist.parent
+    held = pygame.with_name("held-pygame")
+    real_predicate = installer._uninstalled_registration_targets_absent
+    swapped = False
+
+    def swap_before_proof(root: Path, expected_pygame: os.stat_result | None = None) -> bool:
+        nonlocal swapped
+        pygame.rename(held)
+        pygame.mkdir(mode=0o755)
+        swapped = True
+        return real_predicate(root, expected_pygame)
+
+    monkeypatch.setattr(installer, "_uninstalled_registration_targets_absent", swap_before_proof)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert swapped is True
+    assert (held / gamelist.name).read_bytes() == before
+    assert list(pygame.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+def test_stale_registration_recovery_refuses_writable_exact_pygame_directory(
+    tmp_path: Path, source_root: Path, mode: int,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    gamelist.parent.chmod(mode)
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "file"])
+def test_stale_registration_recovery_refuses_unverifiable_exact_pygame_directory(
+    tmp_path: Path, source_root: Path, replacement: str,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    pygame = gamelist.parent
+    held = pygame.with_name("held-pygame")
+    pygame.rename(held)
+    held_gamelist = held / gamelist.name
+    if replacement == "symlink":
+        pygame.symlink_to(held, target_is_directory=True)
+    else:
+        pygame.write_text("not a directory")
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert held_gamelist.read_bytes() == before
+
+
+@pytest.mark.parametrize("condition", ["world-writable", "symlink", "directory"])
+def test_stale_registration_recovery_refuses_unsafe_exact_gamelist(
+    tmp_path: Path, source_root: Path, condition: str,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    held = gamelist.with_name("held-gamelist.xml")
+    if condition == "world-writable":
+        gamelist.chmod(0o666)
+    else:
+        gamelist.rename(held)
+        if condition == "symlink":
+            gamelist.symlink_to(held)
+        else:
+            gamelist.mkdir()
+
+    with pytest.raises(OSError if condition == "symlink" else RuntimeError):
+        installer.recover_stale_registration(tmp_path)
+    assert (gamelist if condition == "world-writable" else held).read_bytes() == before
+
+
+def test_stale_registration_recovery_refuses_partial_state_with_platform_roms_parent(
+    tmp_path: Path, source_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gamelist, before = _post_uninstall_stale_registration(tmp_path, source_root)
+    _roms, _observed = _simulate_platform_owned_roms(tmp_path, monkeypatch)
+    (tmp_path / installer.APP_PARENT_REL / installer.UNINSTALL_JOURNAL).write_text("partial")
+
+    assert installer.recover_stale_registration(tmp_path) == []
+    assert gamelist.read_bytes() == before
+
+
 @pytest.mark.parametrize("relative", [installer.SERVICES_REL, installer.OVERLAY_REL.parent])
 @pytest.mark.parametrize("replacement", ["symlink", "file"])
 def test_stale_registration_recovery_refuses_unverifiable_managed_ancestor(

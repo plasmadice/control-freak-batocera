@@ -1442,6 +1442,34 @@ def _open_owned_relative_dir(root_fd: int, relative: Path) -> int:
         raise
 
 
+def _open_shared_relative_dir(root_fd: int, relative: Path) -> int:
+    """Open platform-managed ancestry while rejecting world-writable or changed entries."""
+    fd = os.dup(root_fd)
+    try:
+        for part in relative.parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                raise RuntimeError("Refusing unsafe shared recovery ancestry")
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                info = os.fstat(child)
+                if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+                    raise RuntimeError("Refusing unsafe shared recovery ancestry")
+                current = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("Shared recovery ancestry changed during validation")
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _entry_absent(root_fd: int, relative: Path) -> bool:
     """Prove an entry absent beneath a stable root without following symlinks."""
     try:
@@ -1462,7 +1490,9 @@ def _entry_absent(root_fd: int, relative: Path) -> bool:
         os.close(parent_fd)
 
 
-def _uninstalled_registration_targets_absent(root: Path) -> bool:
+def _uninstalled_registration_targets_absent(
+    root: Path, expected_pygame: os.stat_result | None = None,
+) -> bool:
     # Recovery is intentionally stricter than uninstall detection: every managed
     # publication surface and every crash artifact must be provably absent.
     try:
@@ -1479,14 +1509,47 @@ def _uninstalled_registration_targets_absent(root: Path) -> bool:
             return False
         targets = (
             APP_REL,
-            LEGACY_APP_REL,
             SERVICES_REL / SERVICE_NAME,
             SERVICES_REL / TAILSCALE_SERVICE_NAME,
-            NATIVE_LAUNCHER_REL.parent,
             OVERLAY_REL,
             LIBRARY_REL,
         )
         if not all(_entry_absent(root_fd, target) for target in targets):
+            return False
+
+        try:
+            roms_fd = _open_shared_relative_dir(root_fd, LEGACY_APP_PARENT_REL.parent)
+        except (OSError, RuntimeError):
+            return False
+        try:
+            try:
+                pygame_fd = _open_owned_relative_dir(roms_fd, Path(LEGACY_APP_PARENT_REL.name))
+            except (OSError, RuntimeError):
+                return False
+        finally:
+            os.close(roms_fd)
+        try:
+            pygame_info = os.fstat(pygame_fd)
+            if expected_pygame is not None and (
+                pygame_info.st_dev,
+                pygame_info.st_ino,
+            ) != (expected_pygame.st_dev, expected_pygame.st_ino):
+                return False
+            if not all(
+                _entry_absent(pygame_fd, target)
+                for target in (
+                    LEGACY_APP_REL.relative_to(LEGACY_APP_PARENT_REL),
+                    NATIVE_LAUNCHER_REL.parent.relative_to(LEGACY_APP_PARENT_REL),
+                )
+            ):
+                return False
+            try:
+                pygame_valid = not any(PYGAME_PARTIAL.fullmatch(name) for name in os.listdir(pygame_fd))
+            except OSError:
+                return False
+        finally:
+            os.close(pygame_fd)
+        if not pygame_valid:
             return False
 
         try:
@@ -1543,19 +1606,6 @@ def _uninstalled_registration_targets_absent(root: Path) -> bool:
                 os.close(services_fd)
 
         try:
-            pygame_fd = _open_owned_relative_dir(root_fd, LEGACY_APP_PARENT_REL)
-        except (OSError, RuntimeError):
-            return False
-        try:
-            try:
-                valid = not any(PYGAME_PARTIAL.fullmatch(name) for name in os.listdir(pygame_fd))
-            except OSError:
-                return False
-        finally:
-            os.close(pygame_fd)
-        if not valid:
-            return False
-        try:
             current_root = os.stat(root, follow_symlinks=False)
         except OSError:
             return False
@@ -1565,13 +1615,14 @@ def _uninstalled_registration_targets_absent(root: Path) -> bool:
 
 
 def _recover_stale_registration_locked(root: Path, *, dry_run: bool = False, strict: bool = False) -> bool:
-    if not _uninstalled_registration_targets_absent(root):
-        return False
     pygame = root / LEGACY_APP_PARENT_REL
-    if not pygame.exists() and not pygame.is_symlink():
-        return False
-    pygame_fd = _open_shared_pygame_dir(pygame)
     try:
+        pygame_fd = _open_native_pygame_dir(pygame)
+    except (OSError, RuntimeError):
+        return False
+    try:
+        if not _uninstalled_registration_targets_absent(root, os.fstat(pygame_fd)):
+            return False
         data, mode, info = _gamelist_state(pygame_fd)
         if data is None or info is None:
             return False

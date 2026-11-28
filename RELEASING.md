@@ -6,6 +6,8 @@ Forgejo remains source of truth. GitHub Releases at `plasmadice/control-freak-ba
 
 Run the full tests, Pyright, compileall, and diff checks. After the release tree is frozen, generate the canonical unsigned runtime-trust input without modifying the checked-in gate:
 
+The current hardening release is `0.1.11`, stable sequence `12`. The exact signed and staged `0.1.10`, sequence `11`, remains immutable predecessor evidence after its live stale-registration recovery correctly failed closed; its identity must never be reused for corrected bytes.
+
 ```bash
 python3 scripts/build_runtime_trust.py \
   --source . --output /secure/staging/release-trust.json

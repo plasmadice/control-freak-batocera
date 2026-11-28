@@ -13,17 +13,20 @@ from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
-CURRENT_RELEASE = "0.1.10"
-CURRENT_STABLE_SEQUENCE = 11
+CURRENT_RELEASE = "0.1.11"
+CURRENT_STABLE_SEQUENCE = 12
 
 
 def test_project_and_runtime_versions_match_release() -> None:
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     readme = (Path(__file__).parents[1] / "README.md").read_text()
+    releasing = (Path(__file__).parents[1] / "RELEASING.md").read_text()
 
     assert project["project"]["version"] == CURRENT_RELEASE
     assert __version__ == CURRENT_RELEASE
     assert f"--release-id {CURRENT_RELEASE} --channel stable" in readme
+    assert f"`{CURRENT_RELEASE}`, stable sequence `{CURRENT_STABLE_SEQUENCE}`" in releasing
+    assert "`0.1.10`, sequence `11`, remains immutable predecessor evidence" in releasing
 
 
 def release_source(tmp_path: Path, *, git: bool = True, version: str = "1.2.3", runtime_version: str | None = None) -> Path:
