@@ -4462,10 +4462,13 @@ def test_manifest_rejects_non_string_release_without_type_error(tmp_path: Path, 
 def test_install_refuses_unknown_launcher_even_with_force(tmp_path: Path, source_root: Path) -> None:
     launcher = app(tmp_path) / "control-freak.pygame"
     launcher.parent.mkdir(parents=True)
+    (tmp_path / "system").chmod(0o755)
     (tmp_path / "system/control-freak").chmod(0o700)
+    launcher.parent.chmod(0o755)
     launcher.write_text("unknown local launcher\n")
-    with pytest.raises(RuntimeError, match="unsafe Control Freak state directory"):
+    with pytest.raises(RuntimeError, match="Refusing unknown application root"):
         install(tmp_path, source_root, "one", "stable", force=True)
+    assert launcher.read_text() == "unknown local launcher\n"
 
 
 def test_install_dry_run_does_not_write(tmp_path: Path, source_root: Path) -> None:

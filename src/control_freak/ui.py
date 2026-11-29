@@ -77,9 +77,11 @@ def _draw_qr(surface: pygame.Surface, value: str, area: pygame.Rect) -> bool:
     return True
 
 
-def render(surface: pygame.Surface, model: AppModel) -> None:
+def render(surface: pygame.Surface, model: AppModel, header_art: pygame.Surface | None = None) -> None:
     surface.fill(INK)
     _header(surface, model)
+    if header_art is not None:
+        surface.blit(header_art, (350, 9))
     _sidebar(surface, model)
     _content(surface, model)
     _footer(surface, model)

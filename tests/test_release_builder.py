@@ -13,8 +13,8 @@ from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
-CURRENT_RELEASE = "0.1.11"
-CURRENT_STABLE_SEQUENCE = 12
+CURRENT_RELEASE = "0.1.14"
+CURRENT_STABLE_SEQUENCE = 15
 
 
 def test_project_and_runtime_versions_match_release() -> None:

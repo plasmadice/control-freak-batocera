@@ -6,7 +6,9 @@ Forgejo remains source of truth. GitHub Releases at `plasmadice/control-freak-ba
 
 Run the full tests, Pyright, compileall, and diff checks. After the release tree is frozen, generate the canonical unsigned runtime-trust input without modifying the checked-in gate:
 
-The current hardening release is `0.1.11`, stable sequence `12`. The exact signed and staged `0.1.10`, sequence `11`, remains immutable predecessor evidence after its live stale-registration recovery correctly failed closed; its identity must never be reused for corrected bytes.
+The Bato-only candidate is `0.1.14`, stable sequence `15`, using the signed `0.1.11` control plane (sequence `12`). The first reference artwork is displayed inside Control Freak only; this does not change the EmulationStation menu icon. Public upgrades and publication are outside this lane.
+
+The exact signed and staged `0.1.10`, sequence `11`, remains immutable predecessor evidence; do not reuse its identity.
 
 ```bash
 python3 scripts/build_runtime_trust.py \

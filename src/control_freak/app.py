@@ -29,6 +29,15 @@ UPDATE_STATE = Path("/userdata/system/control-freak/updates.json")
 NOTES = Path("/userdata/system/control-freak/release-notes")
 USERDATA = Path("/userdata")
 INSTALLER = Path("/userdata/system/control-freak/app/install_batocera.py")
+HEADER_ART = USERDATA / "system/control-freak/library/images/control-freak.png"
+
+
+def _load_header_art() -> pygame.Surface | None:
+    try:
+        return pygame.transform.smoothscale(pygame.image.load(HEADER_ART), (128, 72))
+    except (OSError, pygame.error):
+        # Standalone runs may not have an installed Control Freak library.
+        return None
 
 
 def save_screenshot(path: Path) -> None:
@@ -38,7 +47,7 @@ def save_screenshot(path: Path) -> None:
     surface = pygame.Surface((WIDTH, HEIGHT))
     model = build_fixture_model()
     model.select("web-access")
-    render(surface, model)
+    render(surface, model, _load_header_art())
     path.parent.mkdir(parents=True, exist_ok=True)
     pygame.image.save(surface, path)
     clear_font_cache()
@@ -251,6 +260,7 @@ def run(windowed: bool = False) -> None:
     screen = pygame.display.set_mode(size, flags)
     pygame.display.set_caption("Control Freak")
     canvas = pygame.Surface((WIDTH, HEIGHT))
+    header_art = _load_header_art()
     clock = pygame.time.Clock()
     ip_address = _local_ipv4()
     tailscale_address = _tailscale_ipv4()
@@ -442,7 +452,7 @@ def run(windowed: bool = False) -> None:
             pending_update = _finish_update_check(model, pending_update_check)
             pending_update_check = None
 
-        render(canvas, model)
+        render(canvas, model, header_art)
         destination = screen.get_rect()
         scale = min(destination.w / WIDTH, destination.h / HEIGHT)
         size = (round(WIDTH * scale), round(HEIGHT * scale))

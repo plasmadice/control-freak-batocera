@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pygame
 import sys
 from types import SimpleNamespace
@@ -87,6 +89,22 @@ def test_screenshot_can_render_twice_deterministically(tmp_path) -> None:
     save_screenshot(second)
 
     assert first.read_bytes() == second.read_bytes()
+
+
+def test_screenshot_shows_first_reference_art_when_installed(tmp_path, monkeypatch) -> None:
+    from control_freak import app
+
+    reference = Path(__file__).resolve().parents[1] / "assets/control-freak-logo-1.png"
+    installed = tmp_path / "image.png"
+    installed.write_bytes(reference.read_bytes())
+    monkeypatch.setattr(app, "HEADER_ART", installed)
+    screenshot = tmp_path / "branded.png"
+
+    save_screenshot(screenshot)
+
+    expected = pygame.transform.smoothscale(pygame.image.load(reference), (128, 72))
+    header = pygame.image.load(screenshot).subsurface((350, 9, 128, 72))
+    assert pygame.image.tobytes(header, "RGB") == pygame.image.tobytes(expected, "RGB")
 
 
 def test_qr_code_is_drawn_from_pairing_url(monkeypatch) -> None:

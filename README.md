@@ -6,6 +6,7 @@ Control Freak is an independent community project. It is not affiliated with, en
 
 ## Current functionality
 
+- installed artwork in the local app header; EmulationStation menu artwork is unchanged
 - controller navigation using Batocera's EmulationStation mappings (South confirms, East goes back; Start/Select do nothing)
 - authenticated local Web app and optional existing-tailnet access
 - direct six-digit PIN login, a separate one-time browser-pairing route, and configurable HTTPS ports
@@ -26,7 +27,7 @@ The Web app uses a persistent device-local self-signed HTTPS certificate. Browse
 The manifest-driven installer registers Control Freak in Batocera's built-in `pygame` EmulationStation system when the shared filesystem supports atomic path exchange and the exact `/userdata/roms/pygame` directory is owned by the installer euid and is not group- or world-writable. Native registration places only a minimal service dispatcher at `/userdata/roms/pygame/control-freak-launcher/control-freak.pygame` so EmulationStation's scanner can discover it. Otherwise the installer uses a dedicated root-owned local EmulationStation system and leaves both the shared Pygame gamelist and ROM launcher tree untouched. Immutable releases live below root-owned `/userdata/system/control-freak/app/releases`; an atomic `current.json` selects the active release.
 
 ```bash
-python3 deploy/install_batocera.py --source . --release-id 0.1.11 --channel stable
+python3 deploy/install_batocera.py --source . --release-id 0.1.14 --channel stable
 ```
 
 The scanner-visible launcher invokes `/userdata/system/services/control_freak launch` and contains no application code or trust metadata. The application, launcher, Control Freak library metadata, registration strategy, and root-owned service wrapper must pass strict validation. The platform-managed native Pygame gamelist may be platform-owned and group-writable, but must be a non-symlinked regular file that is not world-writable. Cryptographic verification starts in the service wrapper, which validates the selected registration strategy and signed runtime before executing it. The installer migrates the former `/userdata/roms/pygame/control-freak` and dedicated `controlfreak` layouts while preserving unrelated Pygame games and mutable play metadata.
