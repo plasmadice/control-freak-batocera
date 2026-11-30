@@ -1181,7 +1181,11 @@ def test_install_uses_scanner_visible_native_pygame_launcher(tmp_path: Path, sou
     native_game = ET.parse(tmp_path / "roms/pygame/gamelist.xml").getroot().find("game")
     assert native_game is not None
     assert native_game.findtext("path") == installer.PYGAME_GAME_PATH
-    assert native_game.findtext("image") == "../../system/control-freak/app/image.png"
+    assert native_game.findtext("image") == installer.PYGAME_IMAGE_VALUE
+    pygame_image = tmp_path / installer.PYGAME_IMAGES_REL / installer.PYGAME_IMAGE_NAME
+    assert pygame_image.is_file()
+    assert pygame_image.read_bytes() == (application / "image.png").read_bytes()
+    assert pygame_image.stat().st_mode & 0o777 == installer.PYGAME_IMAGE_MODE
     native_launcher = tmp_path / installer.NATIVE_LAUNCHER_REL
     assert native_launcher.is_file()
     assert native_launcher.suffix == ".pygame"
@@ -1195,6 +1199,56 @@ def test_install_uses_scanner_visible_native_pygame_launcher(tmp_path: Path, sou
         "image": {"sha256": installer.checksum(library / "images/control-freak.png"), "mode": 0o644},
         "launcher": {"sha256": installer.checksum(native_launcher), "mode": 0o644},
     }
+
+
+def test_update_migrates_legacy_native_image_path(tmp_path: Path, source_root: Path) -> None:
+    """A real predecessor (e.g. the signed 0.1.14 installer) wrote the legacy image path."""
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    parsed = ET.parse(gamelist)
+    game = parsed.getroot().find("game")
+    assert game is not None
+    image_element = game.find("image")
+    assert image_element is not None
+    image_element.text = installer.LEGACY_PYGAME_IMAGE_VALUE
+    parsed.write(gamelist, encoding="utf-8", xml_declaration=True)
+
+    install(tmp_path, source_root, "two", "stable")
+
+    native_game = ET.parse(gamelist).getroot().find("game")
+    assert native_game is not None
+    assert native_game.findtext("image") == installer.PYGAME_IMAGE_VALUE
+    pygame_image = tmp_path / installer.PYGAME_IMAGES_REL / installer.PYGAME_IMAGE_NAME
+    assert pygame_image.is_file()
+    assert pygame_image.read_bytes() == (app(tmp_path) / "image.png").read_bytes()
+
+
+def test_update_rejects_tampered_native_image_value(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    gamelist = tmp_path / "roms/pygame/gamelist.xml"
+    parsed = ET.parse(gamelist)
+    game = parsed.getroot().find("game")
+    assert game is not None
+    image_element = game.find("image")
+    assert image_element is not None
+    image_element.text = "./images/not-ours.png"
+    parsed.write(gamelist, encoding="utf-8", xml_declaration=True)
+
+    with pytest.raises(RuntimeError, match="Malformed Control Freak gamelist entry"):
+        install(tmp_path, source_root, "two", "stable")
+
+
+def test_uninstall_removes_only_owned_pygame_image(tmp_path: Path, source_root: Path) -> None:
+    install(tmp_path, source_root, "one", "stable")
+    pygame_image = tmp_path / installer.PYGAME_IMAGES_REL / installer.PYGAME_IMAGE_NAME
+    assert pygame_image.is_file()
+    sibling = pygame_image.parent / "other-system.png"
+    sibling.write_bytes(b"unrelated art")
+
+    uninstall(tmp_path)
+
+    assert not pygame_image.exists()
+    assert sibling.read_bytes() == b"unrelated art"
 
 
 def test_update_replaces_owned_ports_theme_registration(tmp_path: Path, source_root: Path) -> None:

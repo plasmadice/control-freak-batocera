@@ -3,12 +3,12 @@
     {
       "mode": 420,
       "path": "control_freak/__init__.py",
-      "sha256": "2fa19c50c92efe93d662ef0a11718e00ed2e3024e47cab7da0f2232fa35b790c"
+      "sha256": "78cea6d42a1e165cc8ddbbd5c5f17bf5dd76df4f4d1930e2575e8ada5d07013a"
     },
     {
       "mode": 420,
       "path": "control_freak/app.py",
-      "sha256": "8f8109a7ead3dcb5377ecfbe64e6dbeaa6000fcd541366a8fcfecfd5d184e99f"
+      "sha256": "10fed1ba64613b930c351304b97526c5dfbb05c2897130b58a3530e686167b56"
     },
     {
       "mode": 420,
@@ -38,7 +38,12 @@
     {
       "mode": 420,
       "path": "control_freak/model.py",
-      "sha256": "d179bd110c5907120754f3714048e54022beef6b95e1518c56c0a12f63fdcc9a"
+      "sha256": "2461a9ed2309fcb1088a8a473b1bc7c636fb80f39d8356847728d72bd2a2c8f7"
+    },
+    {
+      "mode": 420,
+      "path": "control_freak/music.py",
+      "sha256": "0d55b1f94631c509ca52005d7ab745b242de2341e6d404a32e1ece9d41f5d005"
     },
     {
       "mode": 420,
@@ -63,7 +68,7 @@
     {
       "mode": 420,
       "path": "control_freak/tailscale.py",
-      "sha256": "19f7726672d507dacfa7bed99b085dc32fc7a2ccd36623322ac01c11205c0462"
+      "sha256": "c62f1858f1cdca2934f604ca3743543a92468e14ca5b92ad18abb7bb8e7bd015"
     },
     {
       "mode": 420,
@@ -73,22 +78,22 @@
     {
       "mode": 420,
       "path": "control_freak/ui.py",
-      "sha256": "4255f7ff5149e41ff3b7a7d69a55759255e275bb1758881d8deb51ec359e1f60"
+      "sha256": "026b70dcedd54e551cc28962732e25dbeb7e7ff7cd40675366f0f69904429ee6"
     },
     {
       "mode": 420,
       "path": "control_freak/updates.py",
-      "sha256": "17bf3c0ab136bdf5fca36a1e0c473e12d3df93afb6bff62a0e3e47ac6ee3ae70"
+      "sha256": "84faf2a6e98766705f2402b87264b8b5decc1e62ad391fa6714770d6d5411ce8"
     },
     {
       "mode": 420,
       "path": "control_freak/web.py",
-      "sha256": "35e8ced115c5e59b617fe73549e5dd274fe2dec7a483c180a1a2cd403a2218a0"
+      "sha256": "dc84a7c915ad1164583f51bcc831e0e1bd9c3727ab578233b5993b86a411a38e"
     }
   ],
   "service": {
     "mode": 493,
-    "sha256": "181f9a9e27ef085b6af69d6223ff03789cc2e3f7650d0e48af9aab32cdd9ef64"
+    "sha256": "9cb7e45802de626f8887d2e23afa4b14ddc9d59b646628ea9d8c040a93af8345"
   },
   "source": [
     {
@@ -129,7 +134,7 @@
     {
       "mode": 493,
       "path": "deploy/control_freak",
-      "sha256": "357d49d6a63d2ca9ef7dc14968f5d923393450392a1640446d754df195190c77"
+      "sha256": "325f6f1c0f900d9320e5126bc9943b64c5215aea03fc23dc395289a5aa4e1a53"
     },
     {
       "mode": 420,
@@ -139,7 +144,7 @@
     {
       "mode": 420,
       "path": "deploy/install_batocera.py",
-      "sha256": "6f1de35799d4d815299298829639a9bcee9a45b303f34ed9b753c1a5876de4d0"
+      "sha256": "f42a797316d5e4f18476720051c294f656d0926538edcaac5dc524c42aebd717"
     },
     {
       "mode": 420,

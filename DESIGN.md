@@ -1,6 +1,15 @@
 # Design direction
 
-## Technical field guide
+## Web: Arcade Control desktop dashboard
+
+The browser uses the Docker-era dashboard at Arcade Control `0ec6a30` as its visual reference; the controller app below keeps its own design. Rendered comparisons use synthetic cabinet data.
+
+- **Palette:** navy ground `#0b1622`, panel `#132231`, raised panel `#182b3c`, border `#31485a`, text `#f3f7f8`, secondary text `#a8bac7`, lavender selection and focus `#b39af7`, green health `#6bd8a3`.
+- **Structure:** product masthead and utility actions, grouped Operate / Library / System rail, three compact cabinet summary cards, and one selected workspace. On smaller viewports the rail becomes a horizontally scrollable strip of compact groups, in the same keyboard and reading order as on desktop.
+- **Music:** familiar Library & playback / Profiles navigation, an explicit active profile, a Now playing panel, bounded track browsing, and separate playlist and native favorites views. Viewing a profile never changes playback. Paths and track names wrap rather than clipping.
+- **Controls:** 44-pixel browser targets, native form elements, visible lavender focus, normal page navigation, and no auto-refresh that interrupts an in-progress edit.
+
+## Technical field guide (Batocera app)
 
 Control Freak should read like a precise service tool built for a television, not a web dashboard enlarged to 720p and not an imitation arcade menu.
 

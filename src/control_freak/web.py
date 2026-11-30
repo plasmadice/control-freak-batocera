@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import stat
@@ -21,14 +22,25 @@ from threading import BoundedSemaphore, Lock, Thread
 import time
 from typing import cast
 
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .audio import enforce as enforce_audio, outputs as audio_outputs, read_state as read_audio_state, set_sink_blocked
+from .music import Library, read_library
 from .stateio import locked, opened, read_json, write_json
 from .tailscale import setup as setup_tailscale, status as tailscale_status
 
 STATE_PATH = Path("/userdata/system/control-freak/web.json")
 CURRENT_PATH = Path("/userdata/system/control-freak/app/current.json")
+BATOCERA_CONFIG = Path("/userdata/system/batocera.conf")
+BATOCERA_SETTINGS = {
+    "system.hostname": "Configured hostname",
+    "system.timezone": "Time zone",
+    "updates.enabled": "Check for Batocera updates",
+    "updates.type": "Batocera update channel",
+    "audio.bgmusic": "Menu music",
+    "system.suspendmode": "Power-button behavior",
+}
+BATOCERA_SWITCHES = {"updates.enabled", "audio.bgmusic"}
 HASH = re.compile(r"[0-9a-f]{64}")
 TAILSCALE_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 PAIRING_LIFETIME = 300
@@ -42,8 +54,8 @@ PORT_MAX = 65535
 PIN_DIGITS = 6
 PIN_KDF = "pbkdf2-sha256"
 PIN_ITERATIONS = 240_000
-SESSION_IDLE_LIFETIME = 30 * 60
-SESSION_ABSOLUTE_LIFETIME = 24 * 60 * 60
+SESSION_IDLE_LIFETIME = 7 * 24 * 60 * 60
+SESSION_ABSOLUTE_LIFETIME = 30 * 24 * 60 * 60
 UNINSTALL_CONFIRMATION_LIFETIME = 5 * 60
 THROTTLE_MAX = 5 * 60
 CLOCK_TOLERANCE = 5
@@ -51,6 +63,7 @@ BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 INSTALLER = Path("/userdata/system/control-freak/app/install_batocera.py")
 USERDATA = Path("/userdata")
+MUSIC_PROC = Path("/proc")
 UNINSTALL_PHRASES = {
     "keep": "UNINSTALL CONTROL FREAK AND KEEP CONFIGURATION",
     "all": "REMOVE CONTROL FREAK AND ALL DATA",
@@ -261,6 +274,10 @@ def update_state(path: Path, *, enabled: bool, tailscale: bool, port: int | None
         return _update_state(directory_fd, name, enabled=enabled, tailscale=tailscale, port=port, rotate_pin=rotate_pin)
 
 
+def _session_cookie(token: str) -> str:
+    return f"cf_session={token}; Path=/; Max-Age={SESSION_IDLE_LIFETIME}; Secure; HttpOnly; SameSite=Strict"
+
+
 def csrf_token(token: str) -> str:
     return hmac.new(token.encode(), b"control-freak-csrf", hashlib.sha256).hexdigest()
 
@@ -320,8 +337,34 @@ def _status() -> dict[str, str]:
     return {"machine": socket.gethostname().upper(), "release": str(release)}
 
 
-def _page(token: str) -> bytes:
-    status = _status()
+def _batocera_settings() -> str:
+    try:
+        with os.fdopen(os.open(BATOCERA_CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as config:
+            info = os.fstat(config.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return "<p>Batocera settings are unavailable.</p>"
+            limit = 256 * 1024
+            data = config.read(limit + 1)
+        if len(data) > limit:
+            return "<p>Batocera settings are unavailable.</p>"
+    except OSError:
+        return "<p>Batocera settings are unavailable.</p>"
+    values: dict[str, str] = {}
+    for line in data.decode("utf-8", errors="replace").split("\n"):
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if key in BATOCERA_SETTINGS:
+            values[key] = value if value.isprintable() and len(value) <= 160 else ""
+    rows = []
+    for key, label in BATOCERA_SETTINGS.items():
+        value = values.get(key) or "Not set"
+        if key in BATOCERA_SWITCHES:
+            value = {"0": "Disabled", "1": "Enabled"}.get(value, value)
+        rows.append(f"<div><dt>{label}</dt><dd>{escape(value)}</dd></div>")
+    return "<dl>" + "".join(rows) + "</dl>"
+
+
+def _audio_controls(token: str) -> str:
     try:
         policy = read_audio_state()
         devices = audio_outputs()
@@ -337,6 +380,10 @@ def _page(token: str) -> bytes:
         ) or "<p>No audio outputs are currently available.</p>"
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
         audio = "<p>Audio policy is unavailable. Use the Batocera app to inspect it.</p>"
+    return audio
+
+
+def _network_controls(token: str) -> str:
     try:
         tail = tailscale_status()
         raw_tags = tail.get("tags")
@@ -344,33 +391,168 @@ def _page(token: str) -> bytes:
         tailscale = f'''<p>State: <strong>{escape(str(tail["state"]))}</strong></p><form method="post" action="/tailscale"><input type="hidden" name="csrf" value="{csrf_token(token)}"><label>Device name<input name="name" maxlength="63" value="{escape(str(tail.get("name") or socket.gethostname()), quote=True)}" required></label><label>Advertised tags<input name="tags" maxlength="639" value="{escape(tags, quote=True)}" placeholder="tag:arcade,tag:batocera"></label><button type="submit">Review changes</button></form><p><small>Tags are accepted only when your tailnet ACL permits them. Control Freak never stores an auth key.</small></p>'''
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
         tailscale = "<p>Tailscale status is unavailable.</p>"
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>Control Freak</title>
-<style>
-:root{{--ink:#071019;--panel:#111f2b;--line:#294052;--text:#f4f0e7;--muted:#afc0cb;--amber:#f2b84b;--teal:#4fc8b5;color-scheme:dark}}
-*{{box-sizing:border-box}} body{{margin:0;background:var(--ink);color:var(--text);font:16px/1.5 system-ui,sans-serif}}
-main{{max-width:900px;margin:auto;padding:clamp(24px,6vw,72px)}} header{{display:flex;align-items:end;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:24px}}
-h1{{font-size:clamp(2.4rem,8vw,5rem);line-height:.95;letter-spacing:-.04em;margin:0}} .state{{color:var(--teal);font-weight:700}}
-section{{padding:32px 0}} h2{{font-size:1.1rem;margin:0 0 18px;color:var(--amber)}} dl{{margin:0}} div{{display:grid;grid-template-columns:minmax(9rem,1fr) 2fr;gap:24px;padding:18px 0;border-top:1px solid var(--line)}}
-dt{{color:var(--muted)}} dd{{margin:0;font-weight:700;overflow-wrap:anywhere}} .audio-row{{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:18px 0;border-top:1px solid var(--line)}} .audio-row span{{display:grid}} small{{color:var(--muted)}} label{{display:grid;gap:4px;margin:12px 0;color:var(--muted)}} input{{padding:10px;background:var(--ink);border:1px solid var(--line);color:var(--text);font:inherit}} button{{min-width:5rem;min-height:44px;border:1px solid var(--amber);background:transparent;color:var(--amber);font:inherit;font-weight:700;border-radius:4px}} button:focus-visible{{outline:3px solid var(--amber);outline-offset:4px}}
-@media(max-width:560px){{header{{display:block}} .state{{display:block;margin-top:18px}} div{{grid-template-columns:1fr;gap:4px}}}}
-</style></head><body><main><header><h1>Control<br>Freak</h1><span class="state">Web app online</span></header>
-<section><h2>Machine status</h2><dl><div><dt>Machine</dt><dd>{escape(status['machine'])}</dd></div><div><dt>Installed release</dt><dd>{escape(status['release'])}</dd></div><div><dt>Access</dt><dd>Authenticated local session</dd></div></dl></section>
-<section><h2>Blocked audio outputs</h2><p>This is the desired blacklist policy. Mute enforcement can fail independently.</p>{audio}</section>
-<section><h2>Tailscale setup</h2>{tailscale}</section>
-<section><h2>Browser sessions</h2><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Log out this browser</button></form><form method="post" action="/revoke-all"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Revoke all browser sessions</button></form></section>
-<section><h2>Uninstall Control Freak</h2><p>Uninstall requires three separate confirmations. You will confirm intent, explicitly confirm whether configuration is kept or removed, then enter an exact final phrase.</p><form method="post" action="/uninstall/start"><input type="hidden" name="csrf" value="{csrf_token(token)}"><button type="submit">Confirmation 1: begin uninstall review</button></form></section>
-</main></body></html>""".encode()
+    return tailscale
+
+
+def _maintenance(token: str) -> str:
+    csrf = csrf_token(token)
+    return f"""<h2>Setup &amp; actions</h2><h3>Browser sessions</h3>
+<div class="actions"><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf}"><button>Sign out</button></form><form method="post" action="/revoke-all"><input type="hidden" name="csrf" value="{csrf}"><button>Revoke all browser sessions</button></form></div>
+<h3>Uninstall Control Freak</h3><p>Uninstall requires three separate confirmations. Review what will be removed before choosing whether to keep the cabinet configuration.</p><form method="post" action="/uninstall/start"><input type="hidden" name="csrf" value="{csrf}"><button class="danger">Review uninstall</button></form>"""
+
+
+NAVIGATION = (
+    ("Operate", (("/", "Uptime & health"), ("/hardware", "Hardware"), ("/network", "Network"))),
+    ("Library", (("/music", "Music"),)),
+    ("System", (("/settings", "Configuration"), ("/maintenance", "Setup & actions"))),
+)
+WORKSPACES = {url: label for _, links in NAVIGATION for url, label in links}
+DASHBOARD_STYLE = """
+:root{color-scheme:dark;--bg:#0b1622;--panel:#132231;--strong:#182b3c;--line:#31485a;--text:#f3f7f8;--muted:#a8bac7;--accent:#b39af7;--good:#6bd8a3;--action:#24394d;--radius:12px}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:1rem/1.5 system-ui,sans-serif}::selection{background:var(--accent);color:var(--bg)}
+.shell{width:min(100%,1500px);margin:auto;padding:24px 30px 48px}.top,.actions{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}.top{padding:4px 0 22px}.top h1{font-size:2.35rem;line-height:1.08;letter-spacing:-.025em;margin:0}.top p{margin:.4rem 0 0;color:var(--muted)}
+.detail-grid{display:grid;grid-template-columns:220px minmax(0,1fr);gap:24px;align-items:start}.tabs{position:sticky;top:20px;min-width:0}.nav-group{padding:0 0 16px;margin:0 0 16px;border-bottom:1px solid var(--line)}.nav-group:last-child{border-bottom:0}.nav-group-title,.card-label{display:block;color:var(--muted);font-size:.75rem;font-weight:750;letter-spacing:.075em;text-transform:uppercase}.nav-group-title{margin:0 10px 7px}.tabs a{display:flex;align-items:center;min-height:44px;padding:8px 10px;color:var(--muted);font-weight:650;text-decoration:none;border-radius:9px}.tabs a:hover,.tabs a[aria-current]{background:var(--panel);color:var(--text)}.tabs a[aria-current]{color:var(--accent)}
+.workspace{min-width:0}.summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:18px}.summary-card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:18px}.summary-card{min-height:150px;background:var(--strong)}.summary-card p{margin:.5rem 0 0}.summary-value{display:block;margin-top:.8rem;font-size:1.35rem;line-height:1.25;overflow-wrap:anywhere}.machine{color:var(--accent);font-size:1.65rem}.healthy{color:var(--good)}.panel{margin-bottom:16px;min-width:0}.panel h2,.workspace h2{font-size:1.25rem;line-height:1.25;margin:0 0 .65rem}.panel h3{font-size:1.05rem;margin:1.3rem 0 .5rem}.muted,p,dt,small{color:var(--muted)}p{max-width:72ch;margin:.35rem 0 .9rem}
+dl{margin:0}dl div{display:grid;grid-template-columns:minmax(9rem,1fr) 2fr;gap:1rem;padding:.65rem 0;border-top:1px solid var(--line)}dd{margin:0;font-weight:650;overflow-wrap:anywhere}.audio-row{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.65rem 0;border-top:1px solid var(--line)}.audio-row span{display:grid;overflow-wrap:anywhere}
+a{color:#a9c6eb;text-underline-offset:.21em}button,.button,input,select{font:inherit;min-height:44px;border:1px solid var(--line);border-radius:9px;padding:.55rem .8rem;color:var(--text)}button,.button{display:inline-flex;align-items:center;background:var(--action);font-weight:650;text-decoration:none;text-align:center;cursor:pointer}button:hover,.button:hover{background:#304b65}.button[aria-current]{border-color:var(--accent);color:var(--accent)}button.danger{background:#54313c}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.actions{justify-content:flex-start}
+label{display:grid;gap:.25rem;margin:.6rem 0;color:var(--muted)}input,select{min-width:0;max-width:100%;width:min(100%,24rem);background:#0d1b28}.subnav{margin:12px 0 16px}.music-filters{display:flex;align-items:end;gap:8px 12px;flex-wrap:wrap;margin-bottom:12px}.music-filters label{margin:0;min-width:0}.music-filters select,.music-filters input{width:100%}.auth-shell{max-width:38rem;margin:clamp(1rem,9vh,5rem) auto}.auth-shell .top{padding-bottom:18px}.auth-shell form+form{margin-top:.75rem}.auth-shell input[type=radio]{width:auto;min-height:0;accent-color:var(--accent)}.auth-shell label:has(input[type=radio]){display:flex;align-items:baseline;gap:.6rem}.auth-shell [role=alert]{color:#ffb2bc}.entries{padding:0;margin:0;list-style:none;display:grid;gap:8px}.entry{background:var(--strong);border:1px solid var(--line);border-radius:9px;padding:10px 12px;overflow-wrap:anywhere}.entry small{display:block}.pager{align-items:center;justify-content:center;margin-top:12px}
+@media(max-width:1000px){.detail-grid{grid-template-columns:185px minmax(0,1fr);gap:18px}}
+@media(max-width:800px){.shell{padding:16px 12px 28px}.top h1{font-size:1.8rem}.detail-grid{display:block}.tabs{position:static;display:flex;gap:8px;overflow-x:auto;scroll-snap-type:x proximity;padding:4px 3px 9px;margin:0 0 12px}.nav-group,.nav-group:last-child{flex:none;display:grid;grid-template-columns:repeat(2,max-content);align-content:start;gap:2px 4px;margin:0;padding:6px;border:1px solid var(--line);border-radius:9px;scroll-snap-align:start}.nav-group-title{grid-column:1/-1;margin:0 3px}.tabs a{min-height:44px;padding-inline:7px;white-space:nowrap;font-size:.9375rem}.summary-card{min-height:0;padding:12px}.panel{padding:14px}}
+@media(max-width:540px){.summary{grid-template-columns:1fr;gap:6px}.summary-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center}.summary-value,.summary-card p{margin:0}.summary-card p{grid-column:1/-1}.summary-value,.machine{font-size:1.05rem}dl div{grid-template-columns:1fr;gap:.125rem}}
+"""
+
+
+def _summary(status: dict[str, str]) -> str:
+    try:
+        with (MUSIC_PROC / "uptime").open(encoding="ascii") as info:
+            minutes = int(float(info.read(80).split()[0])) // 60
+        days, remainder = divmod(minutes, 1440)
+        hours, minutes = divmod(remainder, 60)
+        uptime = (f"{days}d " if days else "") + f"{hours}h {minutes}m"
+    except (OSError, ValueError, IndexError, OverflowError):
+        uptime = "Not available"
+    try:
+        disk = shutil.disk_usage(USERDATA)
+        storage = f"{disk.free / (1024 ** 3):.1f} GiB free"
+        total = f"{disk.total / (1024 ** 3):.1f} GiB total on /userdata"
+    except OSError:
+        storage, total = "Not available", "Storage could not be read."
+    return f'''<div class="summary" aria-label="Cabinet summary">
+<div class="summary-card"><span class="card-label">System</span><strong class="summary-value machine">{escape(status['machine'])}</strong><p>Control Freak {escape(status['release'])}</p></div>
+<div class="summary-card"><span class="card-label">Uptime</span><strong class="summary-value">{uptime}</strong><p>Time since Batocera started</p></div>
+<div class="summary-card"><span class="card-label">Storage</span><strong class="summary-value">{storage}</strong><p>{total}</p></div></div>'''
+
+
+def _music_link(**parameters: str | int | None) -> str:
+    query = urlencode({key: value for key, value in parameters.items() if value is not None})
+    return escape(f"/music?{query}" if query else "/music", quote=True)
+
+
+def _profile_label(name: str | None) -> str:
+    if name is None:
+        return "No active profile"
+    return name or "Music folder"
+
+
+def _music_page(library: Library, params: dict[str, list[str]]) -> str:
+    view = params.get("view", [""])[0]
+    search = params.get("q", [""])[0][:100].strip()
+    active = escape(_profile_label(library.active))
+    tabs = "".join(
+        f'<a class="button"{" aria-current=\"page\"" if view == key else ""} href="{_music_link(view=key or None, profile=library.selected)}">{label}</a>'
+        for key, label in (("", "Library &amp; playback"), ("profiles", "Profiles"), ("favorites", "Favorite songs"))
+    )
+    result = f'<h2>Music</h2><p>Background music stored on this cabinet.</p><nav class="actions subnav" aria-label="Music views">{tabs}</nav>'
+    if library.limited:
+        result += '<p role="status">Some results are unavailable or the library exceeds the scan limit.</p>'
+    if view == "profiles":
+        profiles = "".join(
+            f'<li class="entry"><strong>{escape(_profile_label(name))}</strong><small>{"Active on the cabinet" if name == library.active else "Stored profile"}</small><a href="{_music_link(profile=name)}">Browse {escape(_profile_label(name))}</a></li>'
+            for name in library.profiles
+        )
+        return result + f'<section class="panel"><h2>Music profiles</h2><p>Browsing does not switch the active profile.</p><ul class="entries">{profiles}</ul>{"" if profiles else "<p>No native music profiles found.</p>"}</section>'
+    try:
+        supplied_page = int(params.get("page", ["1"])[0][:8])
+    except ValueError:
+        supplied_page = 1
+    page_size = 24
+    if view == "favorites":
+        matching = library.favorites
+        heading = "Favorite songs"
+        empty = "No favorites found in the native favorites playlists."
+    else:
+        matching = tuple(("", name) for name in library.tracks if search.casefold() in name.casefold())
+        heading = "Tracks"
+        empty = "No tracks match this search." if search else "No tracks found in this music folder."
+        playing = escape(library.playing) if library.playing else "No background track detected"
+        options = "".join(
+            f'<option value="{escape(name, quote=True)}"{" selected" if name == library.selected else ""}>{escape(_profile_label(name))}</option>'
+            for name in library.profiles
+        )
+        controls = f'''<form class="music-filters" action="/music" method="get"><label>Music profile<select name="profile">{options}</select></label>
+<label>Find tracks<input type="search" name="q" maxlength="100" value="{escape(search, quote=True)}"></label><button>Show tracks</button></form>''' if options else ""
+        result += f'<section class="panel"><h2>Now playing</h2><div class="entry"><strong>{playing}</strong><small>Active profile: {active}</small></div><p><small>Based on the audio file EmulationStation has open; it may not detect every track.</small></p></section>'
+        result += f'<section class="panel"><h2>Music library</h2>{controls}'
+    page_count = max(1, (len(matching) + page_size - 1) // page_size)
+    page = min(page_count, max(1, supplied_page))
+    start = (page - 1) * page_size
+    entries = "".join(f'<li class="entry"><strong>{escape(name)}</strong>' + (f'<small>{escape(_profile_label(profile))}</small>' if view == "favorites" else "") + "</li>" for profile, name in matching[start:start + page_size])
+    pager = ""
+    if page_count > 1:
+        links = [f'<a class="button" href="{_music_link(view=view or None, profile=library.selected, q=search or None, page=number)}">{label}</a>' for number, label in ((page - 1, "Previous"), (page + 1, "Next")) if 1 <= number <= page_count]
+        pager = f'<nav class="actions pager" aria-label="Music results"><span>Page {page} of {page_count}</span>{"".join(links)}</nav>'
+    results = f'<ul class="entries">{entries}</ul>{pager}' if entries else f'<p>{empty}</p>'
+    if view == "favorites":
+        return result + f'<section class="panel"><h2>{heading}</h2>{results}</section>'
+    playlists = "".join(f'<li class="entry">{escape(Path(name).stem)}</li>' for name in library.playlists[:24])
+    playlist_note = '<p>Showing the first 24 playlists.</p>' if len(library.playlists) > 24 else ""
+    favorites = "".join(f'<li class="entry"><strong>{escape(label)}</strong><small>{escape(_profile_label(profile))}</small></li>' for profile, label in library.favorites[:8])
+    favorite_preview = f'<ul class="entries">{favorites}</ul><p><a href="{_music_link(view="favorites", profile=library.selected)}">All favorite songs</a></p>' if favorites else '<p>No native favorites found.</p>'
+    playlist_preview = f'<ul class="entries">{playlists}</ul>{playlist_note}' if playlists else '<p>No playlists in this profile.</p>'
+    return result + f'<h3>{heading} · {len(matching)}</h3>{results}</section><section class="panel"><h2>Playlists</h2>{playlist_preview}</section><section class="panel"><h2>Favorite songs</h2>{favorite_preview}</section>'
+
+
+def _page(token: str, route: str = "/", music_query: dict[str, list[str]] | None = None) -> bytes:
+    status = _status()
+    nav = "".join(
+        f'<div class="nav-group"><span class="nav-group-title">{group}</span>' + "".join(
+            f'<a{" aria-current=\"page\"" if route == url else ""} href="{url}">{escape(label)}</a>' for url, label in links
+        ) + "</div>" for group, links in NAVIGATION
+    )
+    if route == "/music":
+        params = music_query or {}
+        refresh = _music_link(**{name: params[name][0] for name in ("view", "profile", "q", "page") if name in params})
+        try:
+            content = _music_page(read_library(USERDATA, MUSIC_PROC, params.get("profile", [None])[0]), params)
+        except OSError:
+            content = '<section class="panel"><h2>Music</h2><p>The native music library is not available.</p></section>'
+    else:
+        refresh = route
+        if route == "/maintenance":
+            content = _maintenance(token)
+        elif route == "/settings":
+            content = f'<h2>Batocera settings</h2><p>Saved values on this cabinet. Changes are not available here yet.</p>{_batocera_settings()}'
+        elif route == "/hardware":
+            content = f'<h2>Hardware</h2><h3>Audio outputs</h3><p>Block unwanted outputs. This list shows the saved policy, not live mute status.</p>{_audio_controls(token)}'
+        elif route == "/network":
+            content = f'<h2>Network</h2><h3>Tailscale setup</h3>{_network_controls(token)}'
+        else:
+            content = '<h2>Uptime &amp; health</h2><dl><div><dt>Web app</dt><dd class="healthy">Online</dd></div><div><dt>Access</dt><dd>Authenticated local session</dd></div></dl>'
+        content = f'<section class="panel">{content}</section>'
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>{escape(WORKSPACES[route])} · Control Freak</title><style>{DASHBOARD_STYLE}</style></head>
+<body><div class="shell"><header class="top"><div><h1>Control Freak</h1><p>Web app online · {escape(status['machine'])}</p></div><div class="actions"><a class="button" href="/settings">Settings</a><a class="button" href="{refresh}">Refresh</a></div></header>
+<div class="detail-grid"><nav class="tabs" aria-label="Cabinet sections">{nav}</nav><main class="workspace">{_summary(status)}{content}</main></div></div></body></html>'''.encode()
+
+
+def _review_page(title: str, content: str) -> bytes:
+    safe_title = escape(title)
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>{safe_title} · Control Freak</title><style>{DASHBOARD_STYLE}</style></head>
+<body><main class="shell auth-shell"><header class="top"><div><h1>Control Freak</h1></div></header><section class="panel"><h2>{safe_title}</h2>{content}</section></main></body></html>'''.encode()
 
 
 def _login_page(message: str = "") -> bytes:
     notice = f'<p role="alert">{escape(message)}</p>' if message else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>Control Freak sign in</title><style>
-:root{{--ink:#071019;--panel:#111f2b;--text:#f4f0e7;--muted:#afc0cb;--amber:#f2b84b;color-scheme:dark}}*{{box-sizing:border-box}}body{{margin:0;background:var(--ink);color:var(--text);font:18px/1.5 system-ui,sans-serif}}main{{max-width:32rem;margin:12vh auto;padding:2rem}}h1{{font-size:3rem;line-height:1;margin:0 0 1rem}}p{{color:var(--muted)}}label,input,button{{display:block;width:100%}}input{{font:2rem/1.2 ui-monospace,monospace;letter-spacing:.3em;padding:.7rem;margin:.5rem 0 1rem;background:var(--panel);border:1px solid var(--muted);color:var(--text)}}button{{min-height:48px;border:1px solid var(--amber);background:transparent;color:var(--amber);font:inherit;font-weight:700}}
-</style></head><body><main><h1>Control Freak</h1><p>Enter the six-digit PIN shown in the Batocera app.</p>{notice}<form method="post" action="/login"><label for="pin">Web app PIN</label><input id="pin" name="pin" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required><button type="submit">Open dashboard</button></form></main></body></html>""".encode()
-
+    return _review_page("Sign in", f'''<p>Enter the six-digit PIN shown in the Batocera app, or use your saved six-digit PIN. If you forgot it, open Network &amp; Web in the Batocera app and choose Reset Web app PIN. Resetting signs out the current browser.</p>{notice}<form method="post" action="/login"><label for="pin">Web app PIN<input id="pin" name="pin" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label><button type="submit">Open dashboard</button></form>''')
 
 class Handler(BaseHTTPRequestHandler):
     state_path: Path
@@ -527,16 +709,35 @@ class Handler(BaseHTTPRequestHandler):
                     write_json(directory_fd, name, state)
             if valid:
                 self._clear_uninstall_confirmations()
-                cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
+                cookie = _session_cookie(session)
                 self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             else:
                 self._send(HTTPStatus.UNAUTHORIZED, b"Pairing link is invalid.", "text/plain; charset=utf-8")
             return
-        session = self._session(state)
-        if route.path != "/":
+        if route.path not in WORKSPACES:
             self._send(HTTPStatus.NOT_FOUND)
             return
-        self._send(HTTPStatus.OK, _page(session) if session else _login_page())
+        session = self._session(state)
+        if not session:
+            self._send(HTTPStatus.OK, _login_page())
+            return
+        music_query = None
+        if route.path == "/music":
+            try:
+                if len(route.query) > 2048:
+                    raise ValueError("Music query too long")
+                music_query = parse_qs(route.query, keep_blank_values=True, max_num_fields=8)
+                if music_query.get("view", [""])[0] not in {"", "profiles", "favorites"}:
+                    raise ValueError("Unknown music view")
+            except ValueError:
+                self._send(HTTPStatus.BAD_REQUEST)
+                return
+        try:
+            body = _page(session, route.path, music_query)
+        except KeyError:
+            self._send(HTTPStatus.NOT_FOUND, b"Music profile not found.", "text/plain; charset=utf-8")
+            return
+        self._send(HTTPStatus.OK, body, headers={"Set-Cookie": _session_cookie(session)})
 
     def do_POST(self) -> None:
         state = read_state(self.state_path)
@@ -571,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.UNAUTHORIZED, _login_page("That PIN was not accepted."))
                 return
             self._clear_uninstall_confirmations()
-            cookie = f"cf_session={session}; Path=/; Secure; HttpOnly; SameSite=Strict"
+            cookie = _session_cookie(session)
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/", "Set-Cookie": cookie})
             return
         allowed_routes = {"/audio", "/tailscale", "/tailscale/apply", "/logout", "/revoke-all", "/uninstall/start", "/uninstall/scope", "/uninstall/apply", "/uninstall/cancel"}
@@ -602,7 +803,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/uninstall/start":
             operation = self._new_uninstall_confirmation(session)
-            body = f'''<!doctype html><html lang="en"><body><main><h1>Confirmation 2 of 3</h1><p>Select and explicitly confirm the exact retention scope. Merely selecting an option is not confirmation.</p><form method="post" action="/uninstall/scope"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><label><input type="radio" name="scope" value="keep" required> Keep configuration — remove the app but retain device configuration for reinstall.</label><label><input type="radio" name="scope" value="all" required> Remove everything — also remove configuration, credentials, logs, and managed Tailscale files.</label><button type="submit">Confirm exact retention choice</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form></main></body></html>'''.encode()
+            body = _review_page("Confirmation 2 of 3", f'''<p>Select and explicitly confirm the exact retention scope. Merely selecting an option is not confirmation.</p><form method="post" action="/uninstall/scope"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><label><input type="radio" name="scope" value="keep" required> Keep configuration — remove the app but retain device configuration for reinstall.</label><label><input type="radio" name="scope" value="all" required> Remove everything — also remove configuration, credentials, logs, and managed Tailscale files.</label><button type="submit">Confirm exact retention choice</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form>''')
             self._send(HTTPStatus.OK, body)
             return
         if route == "/uninstall/cancel":
@@ -617,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             phrase = UNINSTALL_PHRASES[scope]
             consequence = "Configuration will be retained." if scope == "keep" else "Configuration, credentials, logs, and managed Tailscale files will also be removed."
-            body = f'''<!doctype html><html lang="en"><body><main><h1>Confirmation 3 of 3</h1><p><strong>{escape(consequence)}</strong></p><p>Type this exact phrase: <code>{escape(phrase)}</code></p><form method="post" action="/uninstall/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><input type="hidden" name="scope" value="{scope}"><label>Exact destructive-action phrase<input name="phrase" autocomplete="off" required></label><button type="submit">Execute selected uninstall</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form></main></body></html>'''.encode()
+            body = _review_page("Confirmation 3 of 3", f'''<p><strong>{escape(consequence)}</strong></p><p>Type this exact phrase: <code>{escape(phrase)}</code></p><form method="post" action="/uninstall/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><input type="hidden" name="scope" value="{scope}"><label>Exact destructive-action phrase<input name="phrase" autocomplete="off" required></label><button type="submit">Execute selected uninstall</button></form><form method="post" action="/uninstall/cancel"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="operation" value="{operation}"><button type="submit">Cancel uninstall</button></form>''')
             self._send(HTTPStatus.OK, body)
             return
         if route == "/uninstall/apply":
@@ -654,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                 )[:63]
                 type(self).tailscale_confirmations = dict(live)
                 type(self).tailscale_confirmations[confirmation] = (time.time() + 300, session, name, tags)
-            body = f'''<!doctype html><html><body><main><h1>Confirm Tailscale change</h1><p>Device name: <strong>{escape(name)}</strong></p><p>Advertised tags: <strong>{escape(",".join(selected) or "none")}</strong></p><p><strong>Warning:</strong> applying identity or tag changes can disconnect this appliance. Keep the local controller UI or console available for recovery.</p><form method="post" action="/tailscale/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="confirmation" value="{confirmation}"><input type="hidden" name="name" value="{escape(name, quote=True)}"><input type="hidden" name="tags" value="{escape(tags, quote=True)}"><button type="submit">Apply exact changes</button></form></main></body></html>'''.encode()
+            body = _review_page("Confirm Tailscale change", f'''<p>Device name: <strong>{escape(name)}</strong></p><p>Advertised tags: <strong>{escape(",".join(selected) or "none")}</strong></p><p><strong>Warning:</strong> applying identity or tag changes can disconnect this appliance. Keep the local controller UI or console available for recovery.</p><form method="post" action="/tailscale/apply"><input type="hidden" name="csrf" value="{escape(supplied, quote=True)}"><input type="hidden" name="confirmation" value="{confirmation}"><input type="hidden" name="name" value="{escape(name, quote=True)}"><input type="hidden" name="tags" value="{escape(tags, quote=True)}"><button type="submit">Apply exact changes</button></form>''')
             self._send(HTTPStatus.OK, body)
             return
         if route == "/tailscale/apply":
@@ -684,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
             if login_url:
                 self._send(HTTPStatus.SEE_OTHER, headers={"Location": login_url})
             else:
-                self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/network"})
             return
         sink = form.get("sink", [""])[0]
         desired = form.get("blocked", [""])[0]
@@ -696,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
             self._send(HTTPStatus.CONFLICT, b"Audio policy could not be updated.", "text/plain; charset=utf-8")
             return
-        self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/"})
+        self._send(HTTPStatus.SEE_OTHER, headers={"Location": "/hardware"})
 
     def _form(self, maximum: int) -> dict[str, list[str]] | None:
         try:

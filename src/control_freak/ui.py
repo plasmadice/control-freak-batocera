@@ -77,13 +77,11 @@ def _draw_qr(surface: pygame.Surface, value: str, area: pygame.Rect) -> bool:
     return True
 
 
-def render(surface: pygame.Surface, model: AppModel, header_art: pygame.Surface | None = None) -> None:
+def render(surface: pygame.Surface, model: AppModel, pointer: tuple[int, int] | None = None) -> None:
     surface.fill(INK)
     _header(surface, model)
-    if header_art is not None:
-        surface.blit(header_art, (350, 9))
     _sidebar(surface, model)
-    _content(surface, model)
+    _content(surface, model, None if model.pending_confirmation or model.overlay_pages else pointer)
     _footer(surface, model)
     if model.pending_confirmation:
         _modal(surface, model)
@@ -107,7 +105,7 @@ def _header(surface: pygame.Surface, model: AppModel) -> None:
     label(surface, "MACHINE", 904, 19, 11, MUTED, True)
     label(surface, str(model.row("device").value).upper(), 904, 39, 20, TEXT, True)
     web_requested = bool(model.row("web-access").value)
-    web_running = web_requested and model.row("web-address").available
+    web_running = web_requested and model.web_runtime_available
     status = "WEB APP ON" if web_running else "WEB APP STARTING" if web_requested else "LOCAL"
     color = TEAL if web_running else AMBER
     pygame.draw.circle(surface, color, (1138 if web_requested else 1168, 43), 6)
@@ -134,7 +132,7 @@ def _sidebar(surface: pygame.Surface, model: AppModel) -> None:
         y += 94
 
 
-def _content(surface: pygame.Surface, model: AppModel) -> None:
+def _content(surface: pygame.Surface, model: AppModel, pointer: tuple[int, int] | None) -> None:
     section = model.current_section
     x = 354
     label(surface, f"SECTION {model.section_index + 1:02}", x, 116, 12, AMBER, True)
@@ -144,10 +142,13 @@ def _content(surface: pygame.Surface, model: AppModel) -> None:
     rows_x, rows_y, rows_w = x, 224, 590
     row_h = 78 if len(section.rows) > 4 else 94
     first_row, visible_rows = _visible_rows(model)
+    context_row = model.current_row if model.rows_focused else section.rows[0]
     for visible_index, row in enumerate(visible_rows):
         index = first_row + visible_index
         y = rows_y + visible_index * (row_h + 8)
         selected = model.rows_focused and index == model.row_index
+        if pointer is not None and row.id in {"web-address", "browser-sign-in"} and pygame.Rect(rows_x, y, rows_w, row_h).collidepoint(pointer):
+            context_row = row
         bg = PANEL_ALT if selected else PANEL
         pygame.draw.rect(surface, bg, (rows_x, y, rows_w, row_h), border_radius=5)
         if selected:
@@ -162,7 +163,7 @@ def _content(surface: pygame.Surface, model: AppModel) -> None:
         for line_index, line in enumerate(wrap_text(description, font(13), 390)[:2]):
             label(surface, line, rows_x + 20, y + (43 if row_h == 78 else 50) + line_index * 15, 13, MUTED if row.available else DIM)
 
-    _context(surface, model, 972, 224, 276, 400)
+    _context(surface, context_row, 972, 224, 276, 400)
 
 
 def _value(surface: pygame.Surface, row: SettingRow, right: int, y: int) -> None:
@@ -180,8 +181,7 @@ def _value(surface: pygame.Surface, row: SettingRow, right: int, y: int) -> None
     surface.blit(image, (right - image.get_width(), y + 3))
 
 
-def _context(surface: pygame.Surface, model: AppModel, x: int, y: int, w: int, h: int) -> None:
-    row = model.current_row
+def _context(surface: pygame.Surface, row: SettingRow, x: int, y: int, w: int, h: int) -> None:
     pygame.draw.rect(surface, pygame.Color("#0e1b23"), (x, y, w, h), border_radius=5)
     pygame.draw.rect(surface, RULE, (x, y, w, h), 1, border_radius=5)
     label(surface, "FIELD NOTE", x + 22, y + 20, 11, AMBER, True)
@@ -194,20 +194,30 @@ def _context(surface: pygame.Surface, model: AppModel, x: int, y: int, w: int, h
         label(surface, line, x + 22, line_y, 15, MUTED)
         line_y += 21
 
+    if row.web_routes:
+        for route, url in row.web_routes:
+            line_y += 12
+            for route_line in wrap_text(route, font(13, True), w - 44):
+                label(surface, route_line, x + 22, line_y, 13, MUTED, True)
+                line_y += 17
+            for url_line in wrap_text(url, font(12), w - 44):
+                label(surface, url_line, x + 22, line_y, 12, TEXT)
+                line_y += 16
+        return
+    if row.qr_value:
+        _draw_qr(surface, row.qr_value, pygame.Rect(x + 86, y + h - 116, 105, 105))
+        return
+
     line_y += 16
     pygame.draw.line(surface, RULE, (x + 22, line_y), (x + w - 22, line_y), 1)
     line_y += 22
     label(surface, row.field_label, x + 22, line_y, 11, MUTED, True)
     line_y += 23
     value = row.field_value or ("ON" if row.kind is RowKind.TOGGLE and row.value else "OFF" if row.kind is RowKind.TOGGLE else str(row.value))
-    value_size = 16 if row.qr_value or len(value) > 36 else 19
-    for value_line in context_value_lines(value.upper(), value_size, 2 if row.qr_value else 3):
+    value_size = 16 if len(value) > 36 else 19
+    for value_line in context_value_lines(value.upper(), value_size, 3):
         label(surface, value_line, x + 22, line_y, value_size, TEXT if row.available else DIM, True)
         line_y += value_size + 4
-
-    if row.qr_value:
-        label(surface, "SCAN TO PAIR", x + 22, y + h - 135, 11, MUTED, True)
-        _draw_qr(surface, row.qr_value, pygame.Rect(x + 86, y + h - 116, 105, 105))
 
     if not row.available:
         line_y += 48

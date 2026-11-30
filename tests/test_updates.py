@@ -270,6 +270,23 @@ def test_manual_check_is_fresh_and_daily_check_only_marks_availability(tmp_path:
     assert installed == []
 
 
+def test_check_for_update_does_not_offer_rollback_when_ahead_of_latest_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    older = {**metadata(), "release_id": "1.0.0"}
+    candidate = release("1.0.0", False)
+    statement = canonical(older)
+    monkeypatch.setattr(updates, "discover", lambda *_args, **_kwargs: candidate)
+    monkeypatch.setattr(updates, "_request", lambda url, limit, opener=None: statement if url.endswith(updates.METADATA_NAME) else b"signature")
+    monkeypatch.setattr(updates, "verify_metadata", lambda *_args, **_kwargs: older)
+
+    result = updates.check_for_update("stable", "1.2.3", b"key", tmp_path / "updates.json")
+
+    assert result["available"] is False
+    assert result["ahead"] is True
+    assert result["release_id"] is None
+
+
+
+
 def test_daily_cache_is_keyed_by_channel_and_installed_release_and_ignores_old_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = tmp_path / "updates.json"
     old = {"version": 1, "last_checked": 99_999, "available": False, "release_id": None, "notes": ""}
@@ -284,7 +301,7 @@ def test_daily_cache_is_keyed_by_channel_and_installed_release_and_ignores_old_s
     updates.daily_check("stable", "1.0.0", b"key", state, now=100_000)
     assert calls == [("stable", "1.0.0")]
 
-    current = {**old, "version": 2, "channel": "stable", "installed": "1.0.0"}
+    current = {**old, "version": 2, "channel": "stable", "installed": "1.0.0", "ahead": False}
     state.write_text(json.dumps(current))
     assert updates.daily_check("stable", "1.0.0", b"key", state, now=100_000) == current
     assert calls == [("stable", "1.0.0")]

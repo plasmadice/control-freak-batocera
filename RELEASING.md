@@ -6,7 +6,7 @@ Forgejo remains source of truth. GitHub Releases at `plasmadice/control-freak-ba
 
 Run the full tests, Pyright, compileall, and diff checks. After the release tree is frozen, generate the canonical unsigned runtime-trust input without modifying the checked-in gate:
 
-The Bato-only candidate is `0.1.14`, stable sequence `15`, using the signed `0.1.11` control plane (sequence `12`). The first reference artwork is displayed inside Control Freak only; this does not change the EmulationStation menu icon. Public upgrades and publication are outside this lane.
+The Bato-only candidate is `0.1.18`, stable sequence `19`, using the signed `0.1.17` control plane (sequence `18`). The first reference artwork is displayed inside Control Freak only; this does not change the EmulationStation menu icon. Public upgrades and publication are outside this lane.
 
 The exact signed and staged `0.1.10`, sequence `11`, remains immutable predecessor evidence; do not reuse its identity.
 

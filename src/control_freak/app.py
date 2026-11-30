@@ -10,34 +10,26 @@ from pathlib import Path
 import socket
 import subprocess
 from threading import Thread
+import time
 from typing import Any
 
 import pygame
 
 from .audio import outputs as audio_outputs, read_state as read_audio_state, set_blocked
 from .input import EventRouter, configure_sdl_controllers
-from .model import Action, Confirmation, build_fixture_model
+from .model import Action, AppModel, Confirmation, build_fixture_model, web_ipv4
 from .preferences import read_state as read_preferences, update_state as update_preferences
 from .runtime import configure_web, read_service_enabled, set_service_enabled, web_health
 from .tailscale import install as install_tailscale, setup as setup_tailscale, status as tailscale_status
 from .updates import UpdateError, cached_notes, check_for_update, daily_check, install_candidate
 from .ui import HEIGHT, WIDTH, clear_font_cache, render
-from .web import read_state, update_state as update_web_state
+from .web import read_state
 
 ES_INPUT_CONFIG = Path("/userdata/system/configs/emulationstation/es_input.cfg")
 UPDATE_STATE = Path("/userdata/system/control-freak/updates.json")
 NOTES = Path("/userdata/system/control-freak/release-notes")
 USERDATA = Path("/userdata")
 INSTALLER = Path("/userdata/system/control-freak/app/install_batocera.py")
-HEADER_ART = USERDATA / "system/control-freak/library/images/control-freak.png"
-
-
-def _load_header_art() -> pygame.Surface | None:
-    try:
-        return pygame.transform.smoothscale(pygame.image.load(HEADER_ART), (128, 72))
-    except (OSError, pygame.error):
-        # Standalone runs may not have an installed Control Freak library.
-        return None
 
 
 def save_screenshot(path: Path) -> None:
@@ -47,7 +39,7 @@ def save_screenshot(path: Path) -> None:
     surface = pygame.Surface((WIDTH, HEIGHT))
     model = build_fixture_model()
     model.select("web-access")
-    render(surface, model, _load_header_art())
+    render(surface, model)
     path.parent.mkdir(parents=True, exist_ok=True)
     pygame.image.save(surface, path)
     clear_font_cache()
@@ -68,7 +60,7 @@ def _apply_web_change(model, before: tuple[bool, bool], after: tuple[bool, bool]
         else:
             state = configure(after[0], after[1])
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-        model.sync_web(before[0], before[1], model.web_runtime_available, model.web_token)
+        model.sync_web(before[0], before[1], model.web_runtime_available)
         message = f"Could not update Web app: {exc}"
         model.row("web-access").description = message
         model.current_row.description = message
@@ -76,7 +68,7 @@ def _apply_web_change(model, before: tuple[bool, bool], after: tuple[bool, bool]
     model.web_port = state.get("port", model.web_port)
     if model.web_address:
         model.web_address = model.web_address.rsplit(":", 1)[0] + f":{model.web_port}"
-    model.sync_web(state["enabled"], state["tailscale"], state["running"], state.get("pairing_token", model.web_token), state.get("pin", ""))
+    model.sync_web(state["enabled"], state["tailscale"], state["running"], state.get("pin", ""))
     return True
 
 
@@ -99,6 +91,8 @@ def _apply_service_change(model, before: bool, after: bool, configure=set_servic
         model.row("batocera-service").value = before
         model.row("batocera-service").description = f"Could not update Batocera service: {exc}"
         return False
+    if not model.row("batocera-service").value:
+        model.sync_web(bool(model.row("web-access").value), model.tailscale_requested, False)
     return True
 
 
@@ -120,6 +114,11 @@ def _run_uninstall(model, requested: str, execute=subprocess.run) -> bool:
         return False
 
 
+def _default_tailscale_access(is_fresh: bool, tailscale_state: str) -> bool:
+    """A never-configured install should default to reachable if Tailscale is already up."""
+    return is_fresh and tailscale_state == "Running"
+
+
 def _check_update(model, installed: str, public_key: bytes, check=check_for_update) -> dict | None:
     row = model.row("check-updates")
     try:
@@ -131,8 +130,12 @@ def _check_update(model, installed: str, public_key: bytes, check=check_for_upda
         return None
     row.available = True
     if not result["available"]:
-        row.value = "Up to date"
-        row.description = "The installed release is current for this channel."
+        if result.get("ahead"):
+            row.value = "Running a newer release"
+            row.description = "This device is ahead of the latest published release for this channel; no update is offered."
+        else:
+            row.value = "Up to date"
+            row.description = "The installed release is current for this channel."
         return None
     row.value = f"{result['release_id']} available"
     model.pending_confirmation = Confirmation("check-updates", "Install update", f"Install verified {result['release_id']} now? The current version will be retained for rollback.")
@@ -222,17 +225,35 @@ def _tailscale_ipv4(discover=tailscale_status) -> str | None:
         candidate = str(discover().get("ip", ""))
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
+    return web_ipv4(candidate, tailnet=True)
+
+
+WebStatus = tuple[dict, str, dict[str, str | bool | list[str]], bool]
+
+
+def _web_status(path: Path) -> WebStatus:
+    fresh = not path.exists()
+    policy = read_state(path)
+    ip_address = _local_ipv4()
     try:
-        return str(ipaddress.IPv4Address(candidate))
-    except ipaddress.AddressValueError:
-        return None
+        tail = tailscale_status()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        tail = {"installed": False, "state": "Unavailable"}
+    if _default_tailscale_access(fresh, str(tail.get("state", ""))):
+        policy = {**policy, "tailscale": True}
+    return policy, ip_address, tail, bool(policy["enabled"] and web_health(policy["port"]))
 
 
-def _refresh_pairing(path: Path, state: dict, issue=update_web_state) -> str:
-    settings = {"enabled": state["enabled"], "tailscale": state["tailscale"]}
-    if "port" in state:
-        settings["port"] = state["port"]
-    return issue(path, **settings)["pairing_token"]
+def _sync_web_status(model: AppModel, snapshot: WebStatus) -> None:
+    policy, ip_address, tail, healthy = snapshot
+    model.web_port = policy["port"]
+    lan_ip = web_ipv4(ip_address)
+    model.web_address = f"https://{lan_ip}:{model.web_port}" if lan_ip else ""
+    model.tailscale_address = _tailscale_ipv4(lambda: tail) if tail.get("state") == "Running" else None
+    model.tailscale_dns_name = str(tail.get("dns_name") or "")
+    model.tailscale_name = str(tail.get("name") or "")
+    model.row("tailscale-state").value = str(tail.get("state", "Unavailable"))
+    model.sync_web(policy["enabled"], policy["tailscale"], healthy)
 
 
 def _installed_version(path: Path = Path("/userdata/system/control-freak/app/current.json")) -> str:
@@ -260,25 +281,11 @@ def run(windowed: bool = False) -> None:
     screen = pygame.display.set_mode(size, flags)
     pygame.display.set_caption("Control Freak")
     canvas = pygame.Surface((WIDTH, HEIGHT))
-    header_art = _load_header_art()
     clock = pygame.time.Clock()
-    ip_address = _local_ipv4()
-    tailscale_address = _tailscale_ipv4()
-    try:
-        tailscale_details = tailscale_status()
-        tailscale_address = str(tailscale_details.get("ip") or "") or tailscale_address
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
-        tailscale_details = {"installed": False, "state": "Unavailable"}
     web_state_path = Path("/userdata/system/control-freak/web.json")
-    web_state = read_state(web_state_path)
+    web_state, ip_address, tailscale_details, web_running = _web_status(web_state_path)
+    tailscale_address = _tailscale_ipv4(lambda: tailscale_details) if tailscale_details.get("state") == "Running" else None
     preferences = read_preferences()
-    web_running = bool(web_state["enabled"] and web_health(web_state["port"]))
-    web_token = ""
-    if web_running:
-        try:
-            web_token = _refresh_pairing(web_state_path, web_state)
-        except (OSError, ValueError, json.JSONDecodeError):
-            web_running = False
     try:
         audio_policy = read_audio_state()
         audio_devices = audio_outputs()
@@ -312,10 +319,11 @@ def run(windowed: bool = False) -> None:
         ip_address,
         _connection_type(),
         tailscale_address=tailscale_address,
+        tailscale_dns_name=str(tailscale_details.get("dns_name") or ""),
+        tailscale_name=str(tailscale_details.get("name") or "") or None,
         tailscale_installed=bool(tailscale_details.get("installed")),
         tailscale_state=str(tailscale_details.get("state", "Unavailable")),
         web_runtime_available=web_running,
-        web_token=web_token,
         web_port=web_state["port"],
         web_enabled=web_state["enabled"],
         tailscale_enabled=web_state["tailscale"],
@@ -332,6 +340,9 @@ def run(windowed: bool = False) -> None:
 
     pending_update = None
     pending_update_check = None
+    pending_web_status: Future[WebStatus] | None = None
+    web_revision = probe_revision = 0
+    next_web_probe = 0.0
     while model.running:
         events = pygame.event.get()
         for event in events:
@@ -339,7 +350,7 @@ def run(windowed: bool = False) -> None:
                 model.running = False
         for action in router.actions(events):
             confirmation_before = model.pending_confirmation is not None
-            before = (bool(model.row("web-access").value), bool(model.row("tailscale").value))
+            before = (bool(model.row("web-access").value), model.tailscale_requested)
             before_port = model.web_port
             before_audio = {
                 row.id: bool(row.value)
@@ -357,8 +368,9 @@ def run(windowed: bool = False) -> None:
                 model.web_port = int(model.row("web-port").value)
             except ValueError:
                 model.web_port = before_port
-            after = (bool(model.row("web-access").value), bool(model.row("tailscale").value))
+            after = (bool(model.row("web-access").value), model.tailscale_requested)
             if after != before or model.web_port != before_port:
+                web_revision += 1
                 _apply_web_change(model, before, after)
             after_audio = {
                 row.id: bool(row.value)
@@ -384,6 +396,7 @@ def run(windowed: bool = False) -> None:
                 _apply_preferences_change(model)
             after_service = bool(model.row("batocera-service").value)
             if after_service != before_service:
+                web_revision += 1
                 _apply_service_change(model, before_service, after_service)
             requested = model.last_action
             model.last_action = None
@@ -419,6 +432,7 @@ def run(windowed: bool = False) -> None:
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     model.row("rollback").description = f"Rollback failed safely: {exc}"
             elif requested == "tailscale-install" and confirmation_before:
+                web_revision += 1
                 try:
                     details = install_tailscale()
                     model.row("tailscale-install").available = False
@@ -429,6 +443,7 @@ def run(windowed: bool = False) -> None:
                 except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
                     model.row("tailscale-install").description = f"Tailscale installation failed safely: {exc}"
             elif requested == "tailscale-login":
+                web_revision += 1
                 try:
                     details = setup_tailscale(socket.gethostname())
                     model.row("tailscale-state").value = str(details.get("state", "Needs login"))
@@ -437,9 +452,10 @@ def run(windowed: bool = False) -> None:
                 except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
                     model.row("tailscale-login").description = f"Tailscale setup failed: {exc}"
             elif requested == "web-pin-reset" and confirmation_before:
+                web_revision += 1
                 try:
-                    state = configure_web(True, bool(model.row("tailscale").value), port=model.web_port, rotate_pin=True)
-                    model.sync_web(True, state["tailscale"], state["running"], state.get("pairing_token", model.web_token), state["pin"])
+                    state = configure_web(True, model.tailscale_requested, port=model.web_port, rotate_pin=True)
+                    model.sync_web(True, state["tailscale"], state["running"], state["pin"])
                 except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
                     model.row("web-pin-reset").description = f"PIN reset failed safely: {exc}"
             elif requested in {"uninstall-keep", "uninstall-all"}:
@@ -452,13 +468,41 @@ def run(windowed: bool = False) -> None:
             pending_update = _finish_update_check(model, pending_update_check)
             pending_update_check = None
 
-        render(canvas, model, header_art)
+        if pending_web_status is not None and pending_web_status.done():
+            if probe_revision == web_revision:
+                try:
+                    _sync_web_status(model, pending_web_status.result())
+                except (OSError, RuntimeError, ValueError):
+                    model.sync_web(bool(model.row("web-access").value), model.tailscale_requested, False)
+            pending_web_status = None
+        if model.current_section.id != "network":
+            next_web_probe = 0.0
+        elif pending_web_status is None and time.monotonic() >= next_web_probe:
+            pending_web_status = Future[WebStatus]()
+            probe_revision = web_revision
+            next_web_probe = time.monotonic() + 5
+
+            def probe(result: Future[WebStatus]) -> None:
+                try:
+                    result.set_result(_web_status(web_state_path))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    result.set_exception(exc)
+
+            Thread(target=probe, args=(pending_web_status,), daemon=True).start()
+
         destination = screen.get_rect()
         scale = min(destination.w / WIDTH, destination.h / HEIGHT)
-        size = (round(WIDTH * scale), round(HEIGHT * scale))
-        scaled = pygame.transform.smoothscale(canvas, size)
+        viewport = pygame.Rect(0, 0, round(WIDTH * scale), round(HEIGHT * scale))
+        viewport.center = destination.center
+        pointer = None
+        if pygame.mouse.get_focused():
+            x, y = pygame.mouse.get_pos()
+            if viewport.collidepoint(x, y):
+                pointer = ((x - viewport.x) * WIDTH // viewport.w, (y - viewport.y) * HEIGHT // viewport.h)
+        render(canvas, model, pointer)
+        scaled = pygame.transform.smoothscale(canvas, viewport.size)
         screen.fill((0, 0, 0))
-        screen.blit(scaled, scaled.get_rect(center=destination.center))
+        screen.blit(scaled, viewport)
         pygame.display.flip()
         clock.tick(60)
 

@@ -13,8 +13,8 @@ from scripts.build_release import build_release
 from scripts.build_runtime_trust import build_candidate
 from control_freak import __version__
 
-CURRENT_RELEASE = "0.1.14"
-CURRENT_STABLE_SEQUENCE = 15
+CURRENT_RELEASE = "0.1.18"
+CURRENT_STABLE_SEQUENCE = 19
 
 
 def test_project_and_runtime_versions_match_release() -> None:
@@ -44,7 +44,7 @@ def release_source(tmp_path: Path, *, git: bool = True, version: str = "1.2.3", 
         "assets/control-freak-image.png": b"image",
         **{f"assets/control-freak-logo-{number}.png": b"logo" for number in range(1, 7)},
         **{f"src/control_freak/{name}.py": b"" for name in (
-            "__init__", "app", "audio", "input", "model", "preferences", "runtime",
+            "__init__", "app", "audio", "input", "model", "music", "preferences", "runtime",
             "service", "stateio", "tailscale", "text", "ui", "updates", "web",
         )},
         "src/control_freak/assets/fonts/DejaVuSans.ttf": b"font",

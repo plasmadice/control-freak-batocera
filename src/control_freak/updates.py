@@ -410,6 +410,13 @@ def _sequence_lock(path: Path):
         os.close(fd)
 
 
+def _version_tuple(value: str) -> tuple[int, ...] | None:
+    parts = value.split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
 def check_for_update(channel: str, installed: str, public_key: bytes, state_path: Path, *, opener=_open, now: float | None = None) -> dict:
     release = discover(channel, opener)
     metadata_asset = _asset(release, METADATA_NAME)
@@ -422,8 +429,16 @@ def check_for_update(channel: str, installed: str, public_key: bytes, state_path
     if value["channel"] == "nightly" and not release["prerelease"] or value["channel"] == "stable" and release["prerelease"]:
         raise UpdateError("Signed channel does not match GitHub release")
     retry = _reject_replay(state_path.with_name(SEQUENCE_STATE), channel, value["sequence"], statement)
-    available = retry or value["release_id"] != installed
-    result = {"version": 2, "channel": channel, "installed": installed, "last_checked": int(time.time() if now is None else now), "available": available, "release_id": value["release_id"] if available else None, "notes": value["notes"] if available else ""}
+    current_version = _version_tuple(installed)
+    candidate_version = _version_tuple(value["release_id"])
+    if current_version is not None and candidate_version is not None:
+        newer = candidate_version > current_version
+        ahead = candidate_version < current_version
+    else:
+        newer = value["release_id"] != installed
+        ahead = False
+    available = retry or newer
+    result = {"version": 2, "channel": channel, "installed": installed, "last_checked": int(time.time() if now is None else now), "available": available, "release_id": value["release_id"] if available else None, "notes": value["notes"] if available else "", "ahead": ahead and not available}
     _write_json(state_path, result)
     return {**result, "_candidate": {"release": release, "metadata": value, "statement": statement, "signature": signature}}
 
@@ -433,7 +448,7 @@ def daily_check(channel: str, installed: str, public_key: bytes, state_path: Pat
     current_time = int(time.time() if now is None else now)
     try:
         cached = json.loads(state_path.read_text())
-        if set(cached) == {"version", "channel", "installed", "last_checked", "available", "release_id", "notes"} and cached["version"] == 2 and cached["channel"] == channel and cached["installed"] == installed and type(cached.get("last_checked")) is int and current_time - cached["last_checked"] < 86400:
+        if set(cached) == {"version", "channel", "installed", "last_checked", "available", "release_id", "notes", "ahead"} and cached["version"] == 2 and cached["channel"] == channel and cached["installed"] == installed and type(cached.get("last_checked")) is int and current_time - cached["last_checked"] < 86400:
             return cached
     except (OSError, json.JSONDecodeError):
         pass

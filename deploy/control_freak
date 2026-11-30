@@ -206,7 +206,7 @@ def native_pygame_registered(data: bytes) -> bool:
         "name": "Control Freak",
         "desc": "Controller-first settings and management for Batocera.",
         "genre": "Utility",
-        "image": "../../system/control-freak/app/image.png",
+        "image": "./images/control-freak.png",
         "developer": "Haku",
         "publisher": "Haku",
         "players": "1",

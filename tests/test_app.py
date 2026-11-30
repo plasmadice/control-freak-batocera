@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pygame
 
 import control_freak.app as app
-from control_freak.app import _apply_preferences_change, _apply_service_change, _apply_web_change, _check_update, _connection_type, _display_mode, _finish_update_check, _installed_version, _local_ipv4, _refresh_pairing, _run_uninstall, _show_release_notes, _start_update_check, _tailscale_ipv4
+from control_freak.app import _apply_preferences_change, _apply_service_change, _apply_web_change, _check_update, _connection_type, _default_tailscale_access, _display_mode, _finish_update_check, _installed_version, _local_ipv4, _run_uninstall, _show_release_notes, _start_update_check, _tailscale_ipv4
 from control_freak.model import build_fixture_model
 
 
@@ -84,9 +84,8 @@ def test_web_configuration_failure_restores_model_and_reports_error() -> None:
         ip_address="192.168.1.50",
         tailscale_address="100.64.0.50",
         web_runtime_available=True,
-        web_token="pair-token",
     )
-    model.sync_web(True, True, True, "pair-token")
+    model.sync_web(True, True, True)
 
     def fail(_enabled: bool, _tailscale: bool) -> dict:
         raise OSError("read-only filesystem")
@@ -96,7 +95,8 @@ def test_web_configuration_failure_restores_model_and_reports_error() -> None:
     assert model.row("web-address").available is False
     assert model.row("web-address").qr_value is None
     assert model.row("tailscale").available is False
-    assert model.row("tailscale-address").qr_value is None
+    assert not model.row("web-address").web_routes
+    assert model.row("browser-sign-in").qr_value is None
     assert model.current_row.description == "Could not update Web app: read-only filesystem"
 
 
@@ -140,6 +140,30 @@ def test_batocera_service_toggle_is_applied_from_the_ui() -> None:
     assert _apply_service_change(model, False, True, configure=lambda enabled: enabled) is True
 
 
+def test_disabling_service_hides_web_routes_and_sign_in_without_disabling_saved_web_setting() -> None:
+    model = build_fixture_model(web_enabled=True, web_runtime_available=True, service_enabled=True)
+    assert model.row("browser-sign-in").qr_value
+    assert _apply_service_change(model, True, False, configure=lambda enabled: enabled)
+    assert model.row("web-access").value is True
+    assert not model.row("web-address").web_routes
+    assert model.row("browser-sign-in").qr_value is None
+
+
+def test_network_refresh_removes_disconnected_tailnet_urls_and_restores_them() -> None:
+    model = build_fixture_model(web_enabled=True, web_runtime_available=True, tailscale_address="100.64.0.50", tailscale_enabled=True)
+    policy = {"enabled": True, "tailscale": True, "port": 8787}
+    app._sync_web_status(model, (policy, "192.168.1.51", {"state": "Stopped", "ip": "100.64.0.50"}, True))
+    assert model.row("web-address").web_routes == (("LAN", "https://192.168.1.51:8787"),)
+    assert policy["tailscale"] is True
+    app._sync_web_status(model, (policy, "Offline", {"state": "Running", "ip": "100.64.0.50", "dns_name": "bato.tailnet.ts.net."}, True))
+    assert model.row("web-address").web_routes == (
+        ("Tailscale name", "https://bato.tailnet.ts.net:8787"), ("Tailscale IP", "https://100.64.0.50:8787"),
+    )
+    app._sync_web_status(model, (policy, "192.168.1.51", {"state": "Running", "ip": "100.64.0.50"}, False))
+    assert not model.row("web-address").web_routes
+    assert model.row("browser-sign-in").qr_value is None
+
+
 def test_failed_batocera_service_toggle_restores_the_visible_state() -> None:
     model = build_fixture_model(service_enabled=True)
     model.row("batocera-service").value = False
@@ -157,14 +181,6 @@ def test_local_launch_does_not_reconfigure_persisted_web_policy() -> None:
     assert 'configure_web(True, web_state["tailscale"])' not in source
 
 
-def test_running_web_app_refreshes_a_local_only_pairing_credential() -> None:
-    state = {"enabled": True, "tailscale": False}
-    calls = []
-
-    token = _refresh_pairing(Path("web.json"), state, lambda path, **settings: calls.append((path, settings)) or {"pairing_token": "raw-local-token"})
-
-    assert token == "raw-local-token"
-    assert calls == [(Path("web.json"), {"enabled": True, "tailscale": False})]
 
 
 def test_manual_update_check_marks_candidate_and_requires_install_confirmation() -> None:
@@ -175,6 +191,15 @@ def test_manual_update_check_marks_candidate_and_requires_install_confirmation()
     assert model.row("check-updates").value == "1.2.3 available"
     assert model.pending_confirmation is not None
     assert "Install verified 1.2.3" in model.pending_confirmation.message
+
+
+def test_manual_update_check_shows_ahead_of_latest_without_install_confirmation() -> None:
+    model = build_fixture_model()
+    candidate = {"available": False, "ahead": True, "release_id": None}
+
+    assert _check_update(model, "1.2.3", b"key", check=lambda *_args: candidate) is None
+    assert model.row("check-updates").value == "Running a newer release"
+    assert model.pending_confirmation is None
 
 
 def test_manual_update_check_immediately_shows_progress_without_blocking() -> None:
@@ -254,3 +279,10 @@ def test_bound_local_uninstall_action_invokes_selected_mode_once() -> None:
         assert ("--purge-data" in calls[0][0]) is purge
         assert calls[0][0][-2:] == (["--uninstall", "--purge-data"] if purge else [str(app.USERDATA), "--uninstall"])
         assert model.running is False
+
+
+def test_default_tailscale_access_is_only_on_for_a_fresh_install_with_tailscale_running() -> None:
+    assert _default_tailscale_access(True, "Running") is True
+    assert _default_tailscale_access(True, "Stopped") is False
+    assert _default_tailscale_access(True, "Not installed") is False
+    assert _default_tailscale_access(False, "Running") is False

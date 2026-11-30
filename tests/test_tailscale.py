@@ -82,11 +82,11 @@ def test_status_reports_connected_session(monkeypatch, tmp_path: Path) -> None:
     cli.write_text("binary")
     cli.chmod(0o755)
     monkeypatch.setattr(tailscale, "SYSTEM_CLI", cli)
-    payload = {"BackendState": "Running", "Self": {"HostName": "haku", "TailscaleIPs": ["100.64.0.8"], "Tags": ["tag:arcade"]}}
+    payload = {"BackendState": "Running", "Self": {"HostName": "haku", "DNSName": "haku.tailnet.ts.net.", "TailscaleIPs": ["100.64.0.8"], "Tags": ["tag:arcade"]}}
 
     result = tailscale.status(run=lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=json.dumps(payload)))
 
-    assert result == {"installed": True, "state": "Running", "ip": "100.64.0.8", "name": "haku", "tags": ["tag:arcade"], "login_url": ""}
+    assert result == {"installed": True, "state": "Running", "ip": "100.64.0.8", "name": "haku", "dns_name": "haku.tailnet.ts.net.", "tags": ["tag:arcade"], "login_url": ""}
 
 
 def test_userdata_cli_must_be_owned_nonwritable_and_is_executed_by_fd(monkeypatch, tmp_path: Path) -> None:
@@ -135,6 +135,28 @@ def test_all_embedded_archive_pins_are_complete_sha256_values() -> None:
         "arm": "1c753fef45d497491081db37552b7a2a42c7932292743bf6936cb1a42b6bceb0",
     }
     assert all(tailscale.SHA256.fullmatch(value) for value in tailscale.PINNED_SHA256.values())
+
+
+def test_trusted_candidates_recognize_batocera_userdata_tailscale_path() -> None:
+    batocera_path = Path("/userdata/system/tailscale/bin/tailscale")
+    assert batocera_path in tailscale.EXTERNAL_CLI_CANDIDATES
+    assert batocera_path in tailscale._trusted_candidates()
+
+
+def test_install_recognizes_existing_batocera_userdata_tailscale(monkeypatch, tmp_path: Path) -> None:
+    root, _service = managed_paths(monkeypatch, tmp_path)
+    cli = tmp_path / "userdata-tailscale"
+    cli.write_text("binary")
+    cli.chmod(0o755)
+    monkeypatch.setattr(tailscale, "EXTERNAL_CLI_CANDIDATES", (tailscale.SYSTEM_CLI, tmp_path / "also-missing", cli))
+    called = []
+    monkeypatch.setattr(tailscale, "_download", lambda *_args, **_kwargs: called.append("download") or b"")
+
+    result = tailscale.install(run=lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="{}"))
+
+    assert result["installed"] is True
+    assert called == []
+    assert not root.exists()
 
 
 def test_setup_rejects_shell_metacharacters_before_command_execution(monkeypatch, tmp_path: Path) -> None:

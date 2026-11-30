@@ -6,10 +6,12 @@ Control Freak is an independent community project. It is not affiliated with, en
 
 ## Current functionality
 
-- installed artwork in the local app header; EmulationStation menu artwork is unchanged
+- Control Freak artwork in EmulationStation without an in-app header icon
 - controller navigation using Batocera's EmulationStation mappings (South confirms, East goes back; Start/Select do nothing)
 - authenticated local Web app and optional existing-tailnet access
-- direct six-digit PIN login, a separate one-time browser-pairing route, and configurable HTTPS ports
+- direct six-digit PIN sign-in, a sign-in QR in the local app, and configurable HTTPS ports
+- Docker-era dashboard layout for cabinet uptime, storage, and read-only Batocera settings
+- Music workspace with native EmulationStation Now playing, profile browsing, track search, playlists, and favorite songs
 - UI-driven Tailscale installation and login without storing tailnet auth keys
 - persistent audio-output blacklist enforcement without changing physical audio configuration
 - Batocera service enablement and lifecycle management
@@ -22,12 +24,14 @@ The current release format requires Python 3.12 through 3.14, OpenSSL, `qrcode`,
 
 ## Batocera installation
 
-The Web app uses a persistent device-local self-signed HTTPS certificate. Browsers will warn until that certificate is explicitly trusted; HTTPS encrypts pairing and session credentials, but accepting an unverified certificate does not authenticate the device against an active first-use network attacker.
+When enabling the Web app, the confirmation lists which networks will have access. Focus or hover over **Network & Web → Web address** to see the enabled routes in the Field Note. **Sign in on another browser** opens the PIN form; signing in replaces the previous browser session. Use your saved PIN if it is no longer shown. On the same Web address, browser sign-in survives ordinary upgrades and closing the browser for up to seven idle days, with a 30-day maximum. A Batocera reboot, sign-out, or PIN reset ends the session. An ordinary upgrade does not change the saved PIN. Resetting it in the Batocera app creates a new PIN and signs out the current browser. If your phone cannot reach the LAN QR destination, use an enabled tailnet URL from the Field Note instead.
+
+The direct Web URLs use a device-local self-signed certificate even when opened by Tailscale DNS name. A warning-free tailnet URL would require [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve) with [tailnet HTTPS certificates](https://tailscale.com/kb/1153/enabling-https). Serve is not managed by Control Freak: its loopback proxy would need to obey the same Tailscale access setting as a direct tailnet connection. A publicly trusted certificate for the tailnet name does not cover the direct IP URLs; the certified host name appears in public certificate transparency logs even though Serve itself is private.
 
 The manifest-driven installer registers Control Freak in Batocera's built-in `pygame` EmulationStation system when the shared filesystem supports atomic path exchange and the exact `/userdata/roms/pygame` directory is owned by the installer euid and is not group- or world-writable. Native registration places only a minimal service dispatcher at `/userdata/roms/pygame/control-freak-launcher/control-freak.pygame` so EmulationStation's scanner can discover it. Otherwise the installer uses a dedicated root-owned local EmulationStation system and leaves both the shared Pygame gamelist and ROM launcher tree untouched. Immutable releases live below root-owned `/userdata/system/control-freak/app/releases`; an atomic `current.json` selects the active release.
 
 ```bash
-python3 deploy/install_batocera.py --source . --release-id 0.1.14 --channel stable
+python3 deploy/install_batocera.py --source . --release-id 0.1.18 --channel stable
 ```
 
 The scanner-visible launcher invokes `/userdata/system/services/control_freak launch` and contains no application code or trust metadata. The application, launcher, Control Freak library metadata, registration strategy, and root-owned service wrapper must pass strict validation. The platform-managed native Pygame gamelist may be platform-owned and group-writable, but must be a non-symlinked regular file that is not world-writable. Cryptographic verification starts in the service wrapper, which validates the selected registration strategy and signed runtime before executing it. The installer migrates the former `/userdata/roms/pygame/control-freak` and dedicated `controlfreak` layouts while preserving unrelated Pygame games and mutable play metadata.

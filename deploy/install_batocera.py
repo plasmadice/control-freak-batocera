@@ -37,6 +37,12 @@ PYGAME_GAME_PATH = "./control-freak-launcher/control-freak.pygame"
 STALE_APP_GAME_PATH = "../../system/control-freak/app/control-freak.pygame"
 LEGACY_APP_GAME_PATH = "./control-freak/control-freak.pygame"
 LEGACY_GAME_PATH = "../../system/services/control_freak.pygame"
+PYGAME_IMAGES_REL = LEGACY_APP_PARENT_REL / "images"
+PYGAME_IMAGE_NAME = "control-freak.png"
+PYGAME_IMAGE_MODE = 0o644
+PYGAME_IMAGE_VALUE = "./images/control-freak.png"
+LEGACY_PYGAME_IMAGE_VALUE = "../../system/control-freak/app/image.png"
+RECOGNIZED_PYGAME_IMAGE_VALUES = {PYGAME_IMAGE_VALUE, LEGACY_PYGAME_IMAGE_VALUE}
 RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 V6_STATIC_FILES = (
@@ -1325,7 +1331,7 @@ def gamelist_bytes(data: bytes | None, release_id: str, remove: bool = False, *,
             "name": "Control Freak",
             "desc": "Controller-first settings and management for Batocera.",
             "genre": "Utility",
-            "image": "../../system/control-freak/app/image.png",
+            "image": PYGAME_IMAGE_VALUE,
             "developer": "Haku",
             "publisher": "Haku",
             "players": "1",
@@ -1341,7 +1347,12 @@ def gamelist_bytes(data: bytes | None, release_id: str, remove: bool = False, *,
                     malformed = True
                     break
                 fields[child.tag] = child.text
-            if malformed or any(fields.get(name) != value for name, value in fixed.items()) or set(fields) - set(fixed) - {"playcount", "lastplayed", "gametime", "lang"}:
+            if (
+                malformed
+                or any(fields.get(name) != value for name, value in fixed.items() if name != "image")
+                or fields.get("image") not in RECOGNIZED_PYGAME_IMAGE_VALUES
+                or set(fields) - set(fixed) - {"playcount", "lastplayed", "gametime", "lang"}
+            ):
                 raise RuntimeError("Malformed Control Freak gamelist entry")
     if len(matches) > 1 or matches and matches[0].findtext("name") != "Control Freak":
         raise RuntimeError("Refusing to replace an unknown gamelist entry")
@@ -1357,7 +1368,7 @@ def gamelist_bytes(data: bytes | None, release_id: str, remove: bool = False, *,
             "name": "Control Freak",
             "desc": "Controller-first settings and management for Batocera.",
             "genre": "Utility",
-            "image": "../../system/control-freak/app/image.png",
+            "image": PYGAME_IMAGE_VALUE,
             "developer": "Haku",
             "publisher": "Haku",
             "players": "1",
@@ -1376,7 +1387,7 @@ def _owned_pygame_entry(game: ET.Element, path: str) -> bool:
         "name": "Control Freak",
         "desc": "Controller-first settings and management for Batocera.",
         "genre": "Utility",
-        "image": "../../system/control-freak/app/image.png",
+        "image": PYGAME_IMAGE_VALUE,
         "developer": "Haku",
         "publisher": "Haku",
         "players": "1",
@@ -1388,7 +1399,11 @@ def _owned_pygame_entry(game: ET.Element, path: str) -> bool:
         if not isinstance(child.tag, str) or child.tag in fields or child.attrib or len(child) or (child.tail or "").strip():
             return False
         fields[child.tag] = child.text
-    return all(fields.get(name) == value for name, value in fixed.items()) and set(fields) <= set(fixed) | {"playcount", "lastplayed", "gametime", "lang"}
+    return (
+        all(fields.get(name) == value for name, value in fixed.items() if name != "image")
+        and fields.get("image") in RECOGNIZED_PYGAME_IMAGE_VALUES
+        and set(fields) <= set(fixed) | {"playcount", "lastplayed", "gametime", "lang"}
+    )
 
 
 def stale_registration_bytes(data: bytes) -> bytes:
@@ -1816,6 +1831,51 @@ def _sync_pygame_gamelist(root: Path, remove: bool = False) -> bool:
         return True
     finally:
         os.close(pygame_fd)
+
+
+def _sync_pygame_image(root: Path, remove: bool = False) -> bool:
+    """Keep the shared ES-visible icon in sync with the app's authenticated copy.
+
+    Unlike gamelist.xml, EmulationStation never writes this file while running,
+    so a plain owned-file compare-and-replace is sufficient (no exchange-path dance).
+    """
+    pygame = root / LEGACY_APP_PARENT_REL
+    if remove:
+        if not pygame.exists():
+            return False
+        try:
+            images_fd = _open_shared_pygame_dir(pygame / "images")
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                _current, info = _read_at(images_fd, PYGAME_IMAGE_NAME)
+            except FileNotFoundError:
+                return False
+            if info.st_uid != os.geteuid() or info.st_mode & 0o777 != PYGAME_IMAGE_MODE:
+                raise RuntimeError("Refusing unknown Control Freak pygame image")
+            os.unlink(PYGAME_IMAGE_NAME, dir_fd=images_fd)
+            os.fsync(images_fd)
+            return True
+        finally:
+            os.close(images_fd)
+    expected = (root / APP_REL / "image.png").read_bytes()
+    _mkdirs_no_symlinks(root, PYGAME_IMAGES_REL)
+    images_fd = _open_shared_pygame_dir(pygame / "images")
+    try:
+        try:
+            current, info = _read_at(images_fd, PYGAME_IMAGE_NAME)
+        except FileNotFoundError:
+            _atomic_create_at(images_fd, PYGAME_IMAGE_NAME, expected, PYGAME_IMAGE_MODE)
+            return True
+        if info.st_uid != os.geteuid() or info.st_mode & 0o777 != PYGAME_IMAGE_MODE:
+            raise RuntimeError("Refusing unknown Control Freak pygame image")
+        if current == expected:
+            return False
+        _atomic_write_at(images_fd, PYGAME_IMAGE_NAME, expected, PYGAME_IMAGE_MODE)
+        return True
+    finally:
+        os.close(images_fd)
 
 
 def _required(source: Path) -> dict[str, Path]:
@@ -2419,6 +2479,7 @@ def _roll_forward_uninstall(root: Path, pygame_fd: int, services_fd: int) -> Non
         strategy = manifest.get("registration_strategy", "native" if manifest["version"] == 7 else "local")
         if strategy == "native":
             _sync_pygame_gamelist(root, remove=True)
+            _sync_pygame_image(root, remove=True)
             _refresh_emulationstation(root)
         if manifest["version"] in {6, 7, 8, 9}:
             _remove_registration(root, manifest["registration"], allow_absent=True)
@@ -2735,6 +2796,7 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                 except FileNotFoundError:
                     _atomic_create_at(services_fd, SERVICE_NAME, service_data, SERVICE_MODE)
             pygame_registered = False
+            image_registered = False
             pygame_before = _pygame_gamelist_snapshot(root) if strategy == "native" else (None, 0o644)
             pygame_after = pygame_before
             locked_out = False
@@ -2742,6 +2804,7 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                 if strategy == "native":
                     pygame_registered = _sync_pygame_gamelist(root)
                     pygame_after = _pygame_gamelist_snapshot(root)
+                    image_registered = _sync_pygame_image(root)
                 locked_out = _runtime_lockout(root, False)
                 _service_actions(root, "enable", "start")
             except BaseException as activation_error:
@@ -2754,6 +2817,11 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                 for action in ("stop", "disable"):
                     try:
                         _service_actions(root, action)
+                    except BaseException as exc:
+                        compensation_errors.append(exc)
+                if image_registered:
+                    try:
+                        _sync_pygame_image(root, remove=True)
                     except BaseException as exc:
                         compensation_errors.append(exc)
                 if pygame_registered:
@@ -2846,6 +2914,7 @@ def install(userdata: Path, source: Path, release_id: str, channel: str, force: 
                 os.close(app_fd)
         if strategy == "native":
             _sync_pygame_gamelist(root)
+            _sync_pygame_image(root)
         _update_lifecycle(app, services_fd, stable, service_data, registration, strategy)
         manifest, current = _load_install(app, stable, service_data)
         _recover_shutdown_journal(root, True)
@@ -3178,6 +3247,7 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
         app_quarantined = False
         service_removed = False
         pygame_unregistered = False
+        image_unregistered = False
 
         try:
             if service_info is not None:
@@ -3199,6 +3269,7 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
             strategy = manifest.get("registration_strategy", "native" if manifest["version"] == 7 else "local")
             if strategy == "native":
                 pygame_unregistered = _sync_pygame_gamelist(root, remove=True)
+                image_unregistered = _sync_pygame_image(root, remove=True)
                 _refresh_emulationstation(root)
         except BaseException:
             if service_removed:
@@ -3209,6 +3280,8 @@ def uninstall(userdata: Path, dry_run: bool = False, purge: bool = False) -> lis
                 assert quarantine is not None
                 os.rename(quarantine, "app", src_dir_fd=pygame_fd, dst_dir_fd=pygame_fd)
                 os.fsync(pygame_fd)
+            if image_unregistered:
+                _sync_pygame_image(root)
             if pygame_unregistered:
                 _sync_pygame_gamelist(root)
             if runtime_snapshot is not None:

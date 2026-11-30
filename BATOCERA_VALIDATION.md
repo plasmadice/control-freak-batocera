@@ -4,8 +4,8 @@ These checks require Haku's disposable Batocera 43/44 appliance. They are intent
 
 ## Web app
 
-1. Enable the Web app, record the displayed PIN, and open the shown HTTPS address. Confirm the root shows the PIN form and a correct PIN opens the dashboard.
-2. Scan **Pair another browser** separately. Confirm `/pair` creates a session once and the same link is then rejected.
+1. Enable the Web app and focus or hover over **Web address**. Confirm the Field Note shows the enabled LAN, Tailscale DNS and Tailscale IP URLs where available, and that no Web URL appears in the settings list or when the row no longer has focus or hover. With Tailscale access disabled, the note must not show tailnet URLs.
+2. Scan **Sign in on another browser**. Confirm the QR opens the PIN form without a credential in the URL, a correct PIN opens the dashboard, and the previous browser is signed out.
 3. Disable the Web app, select each offered port (8787, 8443, 9443), re-enable it, and verify the service restarts on only the selected port. Check that an occupied port fails visibly and restores the previous configuration.
 4. Reboot with the service enabled and confirm the saved port and PIN remain valid. The PIN hash, pairing credential, session credential, and TLS private key must remain mode 0600 below `/userdata/system/control-freak`.
 

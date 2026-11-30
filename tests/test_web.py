@@ -138,6 +138,88 @@ def test_pin_login_opens_dashboard_without_consuming_pairing_route(tmp_path: Pat
         thread.join(timeout=2)
 
 
+def test_batocera_settings_are_allowlisted_and_only_visible_after_pin_login(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "batocera.conf"
+    config.write_text(
+        "#system.timezone=commented\nsystem.timezone=America/New_York\n"
+        "audio.bgmusic=0\nupdates.type=<custom>\nwifi.key=never-display-this\n"
+    )
+    monkeypatch.setattr(web, "BATOCERA_CONFIG", config)
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        login = request(server, "/")[2]
+        assert b"America/New_York" not in login
+        assert b"saved six-digit PIN" in login and b"Reset Web app PIN" in login
+        status, headers, _ = post(server, "/login", {"pin": state["pin"]})
+        assert status == 303
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        status, headers, page = request(server, "/settings", cookie)
+        assert status == 200
+        assert headers["cache-control"] == "private, no-store"
+        assert b'aria-current="page" href="/settings"' in page
+        assert b"Batocera settings" in page
+        assert b"America/New_York" in page and b"Disabled" in page
+        assert b"&lt;custom&gt;" in page and b"<custom>" not in page
+        assert b"wifi.key" not in page and b"never-display-this" not in page
+        config.unlink()
+        config.symlink_to(tmp_path / "missing")
+        assert b"Batocera settings are unavailable" in request(server, "/settings", cookie)[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_music_workspace_uses_native_profiles_and_requires_authentication(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "userdata"
+    active = root / "music-profiles" / "Default"
+    other = root / "music-profiles" / "Late night"
+    (active / "Album").mkdir(parents=True)
+    other.mkdir()
+    (root / "music").symlink_to("music-profiles/Default", target_is_directory=True)
+    track = active / "Album" / "Midnight & Snow.mp3"
+    track.touch()
+    (active / "favorites.m3u").write_text(f"#EXTM3U\n{track};Midnight <Snow>\n/var/private.mp3;Do not show\n")
+    (active / "Arcade mix.m3u").touch()
+    (other / "Quiet.mp3").touch()
+    (other / "hidden.mp3").symlink_to(track)
+    proc = tmp_path / "proc"
+    (proc / "10" / "fd").mkdir(parents=True)
+    (proc / "10" / "exe").symlink_to("/usr/bin/emulationstation")
+    (proc / "10" / "fd" / "3").symlink_to(track)
+    monkeypatch.setattr(web, "USERDATA", root)
+    monkeypatch.setattr(web, "MUSIC_PROC", proc, raising=False)
+    state_path = tmp_path / "web.json"
+    state = update_state(state_path, enabled=True, tailscale=False)
+    server = make_server(("127.0.0.1", 0), state_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert b"Midnight" not in request(server, "/music")[2]
+        cookie, _ = authenticated(server, state)
+        status, headers, page = request(server, "/music", cookie)
+        assert status == 200 and headers["cache-control"] == "private, no-store"
+        assert b'aria-current="page" href="/music"' in page
+        assert b"Now playing" in page and b"Midnight &amp; Snow" in page
+        assert b"Midnight &lt;Snow&gt;" in page and b"Arcade mix" in page
+        assert b"Do not show" not in page
+        status, _, filtered = request(server, "/music?profile=Late+night&q=quiet", cookie)
+        assert status == 200 and b"Quiet.mp3" in filtered
+        assert b"hidden.mp3" not in filtered
+        assert (root / "music").readlink() == Path("music-profiles/Default")
+        status, _, profiles = request(server, "/music?view=profiles", cookie)
+        assert status == 200 and b"Active on the cabinet" in profiles and b"Late night" in profiles
+        assert request(server, "/music?profile=..%2F..%2Fetc", cookie)[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_pin_login_is_rate_limited(tmp_path: Path) -> None:
     state_path = tmp_path / "web.json"
     update_state(state_path, enabled=True, tailscale=False)
@@ -169,6 +251,45 @@ def test_login_throttle_persists_across_server_restart(tmp_path: Path) -> None:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+def test_existing_browser_and_pin_survive_service_restart_after_two_days(tmp_path: Path, monkeypatch) -> None:
+    state_path = tmp_path / "web.json"
+    now = [1_000_000.0]
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    state = update_state(state_path, enabled=True, tailscale=False)
+    first = make_server(("127.0.0.1", 0), state_path)
+    worker = Thread(target=first.serve_forever, daemon=True)
+    worker.start()
+    try:
+        status, headers, _ = post(first, "/login", {"pin": state["pin"]})
+        assert status == 303
+        cookie = headers["set-cookie"].split(";", 1)[0]
+    finally:
+        first.shutdown()
+        first.server_close()
+        worker.join(timeout=2)
+    before = read_state(state_path)
+    now[0] += 2 * 24 * 60 * 60
+    replacement = make_server(("127.0.0.1", 0), state_path)
+    worker = Thread(target=replacement.serve_forever, daemon=True)
+    worker.start()
+    try:
+        status, headers, page = request(replacement, "/", cookie)
+        assert status == 200 and b"Authenticated local session" in page
+        assert headers["set-cookie"].startswith(cookie + ";")
+        for attribute in ("Max-Age=", "Secure", "HttpOnly", "SameSite=Strict"):
+            assert attribute in headers["set-cookie"]
+        assert read_state(state_path)["pin_hash"] == before["pin_hash"]
+        token = cookie.split("=", 1)[1]
+        assert post(replacement, "/logout", {"csrf": web.csrf_token(token)}, cookie)[0] == 303
+        assert b"Enter the six-digit PIN" in request(replacement, "/", cookie)[2]
+        status, headers, _ = post(replacement, "/login", {"pin": state["pin"]})
+        assert status == 303 and "Max-Age=" in headers["set-cookie"]
+    finally:
+        replacement.shutdown()
+        replacement.server_close()
+        worker.join(timeout=2)
 
 
 def test_session_idle_expiry_pin_reset_and_logout_revoke_credentials(tmp_path: Path, monkeypatch) -> None:
@@ -485,7 +606,7 @@ def test_authenticated_audio_policy_update_requires_csrf(tmp_path: Path, monkeyp
         connection.request("POST", "/audio", body, {"Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
         response = connection.getresponse()
         assert response.status == 303
-        assert response.getheader("Location") == "/"
+        assert response.getheader("Location") == "/hardware"
         assert policy["blocked"] == ["sink-1"]
         connection.close()
     finally:
@@ -498,7 +619,7 @@ def test_web_audio_status_separates_policy_from_enforcement(monkeypatch) -> None
     monkeypatch.setattr(web, "read_audio_state", lambda: {"version": 1, "blocked": ["sink-1"], "managed": []})
     monkeypatch.setattr(web, "audio_outputs", lambda: [{"value": "sink-1", "label": "HDMI"}])
 
-    page = web._page("session")
+    page = web._page("session", "/hardware")
 
     assert b"Blocked policy" in page
     assert b"kept muted" not in page
@@ -515,7 +636,7 @@ def test_web_uninstall_requires_three_confirmations_and_invokes_bound_scope_once
     thread.start()
     try:
         cookie, csrf = authenticated(server, state)
-        assert b"three separate confirmations" in request(server, "/", cookie)[2]
+        assert b"three separate confirmations" in request(server, "/maintenance", cookie)[2]
         assert calls == []
 
         status, _headers, body = post(server, "/uninstall/start", {"csrf": csrf}, cookie)

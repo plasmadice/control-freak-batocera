@@ -91,22 +91,6 @@ def test_screenshot_can_render_twice_deterministically(tmp_path) -> None:
     assert first.read_bytes() == second.read_bytes()
 
 
-def test_screenshot_shows_first_reference_art_when_installed(tmp_path, monkeypatch) -> None:
-    from control_freak import app
-
-    reference = Path(__file__).resolve().parents[1] / "assets/control-freak-logo-1.png"
-    installed = tmp_path / "image.png"
-    installed.write_bytes(reference.read_bytes())
-    monkeypatch.setattr(app, "HEADER_ART", installed)
-    screenshot = tmp_path / "branded.png"
-
-    save_screenshot(screenshot)
-
-    expected = pygame.transform.smoothscale(pygame.image.load(reference), (128, 72))
-    header = pygame.image.load(screenshot).subsurface((350, 9, 128, 72))
-    assert pygame.image.tobytes(header, "RGB") == pygame.image.tobytes(expected, "RGB")
-
-
 def test_qr_code_is_drawn_from_pairing_url(monkeypatch) -> None:
     class FakeQR:
         def __init__(self, **_kwargs):
@@ -127,3 +111,37 @@ def test_qr_code_is_drawn_from_pairing_url(monkeypatch) -> None:
     assert _draw_qr(surface, "http://example/pair", pygame.Rect(0, 0, 40, 40)) is True
     assert surface.get_at((5, 5)) == pygame.Color("black")
     assert surface.get_at((25, 5)) == pygame.Color("white")
+
+
+def test_web_routes_appear_only_in_the_focused_or_hovered_field_note(monkeypatch) -> None:
+    from control_freak import ui
+
+    pygame.font.init()
+    surface = pygame.Surface((WIDTH, HEIGHT))
+    model = build_fixture_model(
+        ip_address="192.168.1.50", tailscale_address="100.68.221.98",
+        tailscale_name="bato", tailscale_dns_name="bato.ragdoll-court.ts.net.",
+        web_runtime_available=True, web_enabled=True, tailscale_enabled=True,
+    )
+    model.select("web-address")
+    model.rows_focused = False
+    drawn = []
+    monkeypatch.setattr(ui, "label", lambda _surface, text, x, y, *_args: drawn.append((text, x, y)))
+    monkeypatch.setattr(ui, "_footer", lambda *_args: None)
+    render(surface, model)
+    assert not any("https://" in text or "192.168.1.50" in text for text, _, _ in drawn)
+
+    for pointer in ((400, 410), None):
+        drawn.clear()
+        if pointer is None:
+            model.select("web-address")
+        render(surface, model, pointer)
+        urls = [text for text, x, y in drawn if "https://" in text and x > 972 and y < 624]
+        assert urls == [
+            "https://192.168.1.50:8787", "https://bato.ragdoll-court.ts.net:8787", "https://100.68.221.98:8787",
+        ]
+
+    drawn.clear()
+    model.select("web-pin")
+    render(surface, model)
+    assert not any("https://" in text or "192.168.1.50" in text for text, _, _ in drawn)

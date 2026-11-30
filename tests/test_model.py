@@ -24,7 +24,8 @@ def test_local_app_omits_library_and_lockout_prone_controls() -> None:
     row_ids = {row.id for section in model.sections for row in section.rows}
 
     assert model.row("device").value == "BATO"
-    assert model.row("network-status").value == "Wireless · 192.168.1.50"
+    assert model.row("network-status").value == "Wireless"
+    assert not model.row("web-address").web_routes
     assert row_ids.isdisjoint({"rom-scan", "resolution", "restart-emulationstation", "reboot", "health", "storage", "audio-output", "volume", "diagnostics"})
 
 
@@ -121,7 +122,7 @@ def test_unnumbered_audio_output_labels_are_stable_across_discovery_order() -> N
 
 
 def test_web_access_requires_confirmation_and_updates_dependents() -> None:
-    model = build_fixture_model(ip_address="192.168.1.50", tailscale_installed=True, web_runtime_available=True, web_token="pair-token")
+    model = build_fixture_model(ip_address="192.168.1.50", tailscale_installed=True, tailscale_address="100.64.0.50", web_runtime_available=True)
     model.select("web-access")
 
     model.dispatch(Action.SELECT)
@@ -133,12 +134,33 @@ def test_web_access_requires_confirmation_and_updates_dependents() -> None:
     assert model.pending_confirmation is None
     assert model.row("web-access").value is True
     assert model.row("web-address").available is True
-    assert model.row("web-address").value == "https://192.168.1.50:8787"
-    assert model.row("web-address").qr_value == "https://192.168.1.50:8787"
-    assert model.row("pairing-link").qr_value == "https://192.168.1.50:8787/pair?token=pair-token"
+    assert model.row("web-address").value == "See Field Note"
+    assert model.row("web-address").web_routes == (("LAN", "https://192.168.1.50:8787"),)
+    sign_in = model.row("browser-sign-in")
+    assert sign_in.qr_value == "https://192.168.1.50:8787"
+    assert "PIN" in sign_in.description and "signs out" in sign_in.description
     assert model.row("web-address").reason == ""
     assert model.row("tailscale").available is True
     assert model.row("tailscale").reason == ""
+
+
+@pytest.mark.parametrize("tailnet_on", [False, True])
+def test_enabling_web_requires_confirmation_of_the_exact_network_scope(tailnet_on: bool) -> None:
+    model = build_fixture_model(tailscale_address="100.64.0.50", tailscale_enabled=tailnet_on, web_runtime_available=True)
+    model.select("web-access")
+    model.dispatch(Action.SELECT)
+    assert model.pending_confirmation is not None
+    assert "local network" in model.pending_confirmation.message
+    assert ("Tailscale" in model.pending_confirmation.message) is tailnet_on
+    assert not model.row("web-access").value
+    model.dispatch(Action.BACK)
+    assert not model.row("web-access").value
+    model.dispatch(Action.SELECT)
+    # A probe may complete while the dialog is open; it cannot change what was offered.
+    model.sync_web(False, not tailnet_on, True)
+    model.dispatch(Action.SELECT)
+    assert model.row("web-access").value is True
+    assert model.tailscale_requested is tailnet_on
 
 
 def test_web_request_does_not_claim_unavailable_service_is_running() -> None:
@@ -160,6 +182,9 @@ def test_tailscale_requires_installation_valid_address_and_web_access() -> None:
 
     invalid = build_fixture_model(tailscale_address="not-an-ip", web_runtime_available=True, web_enabled=True)
     assert invalid.row("tailscale").available is False
+    disconnected = build_fixture_model(tailscale_installed=True, web_runtime_available=True, web_enabled=True, tailscale_enabled=True)
+    assert disconnected.row("tailscale").available is False
+    assert disconnected.row("web-address").web_routes == (("LAN", "https://192.168.1.87:8787"),)
 
     model.select("web-access")
     model.dispatch(Action.SELECT)
@@ -177,6 +202,16 @@ def test_local_tailscale_setup_requires_disconnect_confirmation_and_recovery_pat
     assert "local controller UI" in row.confirm
 
 
+def test_reopened_web_settings_explain_how_to_sign_in_without_a_visible_pin() -> None:
+    model = build_fixture_model(web_enabled=True, web_runtime_available=True)
+    pin = model.row("web-pin")
+    assert pin.value == "Not shown"
+    assert "saved PIN" in pin.description and "Reset Web app PIN" in pin.description
+    assert "saved PIN" in model.row("browser-sign-in").description
+    model.sync_web(True, False, True, "123456")
+    assert pin.value == "123456"
+
+
 def test_pin_reset_copy_matches_session_revocation_behavior() -> None:
     row = build_fixture_model().row("web-pin-reset")
     assert "revoke every browser session" in row.description
@@ -185,20 +220,30 @@ def test_pin_reset_copy_matches_session_revocation_behavior() -> None:
 
 
 def test_tailscale_address_stays_hidden_until_its_toggle_is_enabled() -> None:
-    model = build_fixture_model(tailscale_address="100.64.0.50", web_runtime_available=True, web_token="pair-token")
+    model = build_fixture_model(tailscale_address="100.64.0.50", web_runtime_available=True)
     model.select("web-access")
     model.dispatch(Action.SELECT)
     model.dispatch(Action.SELECT)
 
     assert model.row("tailscale").available is True
-    assert model.row("tailscale-address").available is False
-    assert model.row("tailscale-address").value == "Hidden"
+    assert model.row("web-address").web_routes == (("LAN", "https://192.168.1.87:8787"),)
 
     model.select("tailscale")
     model.dispatch(Action.SELECT)
-    assert model.row("tailscale-address").available is True
-    assert model.row("tailscale-address").value == "https://100.64.0.50:8787"
-    assert model.row("tailscale-address").qr_value == "https://100.64.0.50:8787/pair?token=pair-token"
+    assert model.row("web-address").web_routes[-1] == ("Tailscale IP", "https://100.64.0.50:8787")
+
+
+def test_tailnet_only_sign_in_uses_an_enabled_route_without_a_bearer_token() -> None:
+    model = build_fixture_model(
+        ip_address="100.64.0.50", tailscale_address="100.64.0.50", tailscale_name="bato",
+        tailscale_dns_name="bato.tailnet.ts.net/not-a-host", web_runtime_available=True,
+        web_enabled=True, tailscale_enabled=True, web_port=9443,
+    )
+    assert model.row("web-address").web_routes == (("Tailscale IP (bato)", "https://100.64.0.50:9443"),)
+    assert model.row("browser-sign-in").qr_value == "https://100.64.0.50:9443"
+    model.sync_web(True, False, True)
+    assert not model.row("web-address").web_routes
+    assert model.row("browser-sign-in").qr_value is None
 
 
 def test_web_access_is_named_web_app() -> None:
@@ -211,7 +256,7 @@ def test_web_port_is_editable_only_while_web_app_is_off() -> None:
     model = build_fixture_model(web_port=8443)
     assert model.row("web-port").value == "8443"
     assert model.row("web-port").available is True
-    model.sync_web(True, False, True, "pair", "123456")
+    model.sync_web(True, False, True, "123456")
     assert model.row("web-port").available is False
     assert model.row("web-pin").value == "123456"
     assert model.row("web-pin-reset").available is True
@@ -224,15 +269,14 @@ def test_running_web_app_restores_addresses_and_qr_codes() -> None:
         web_runtime_available=True,
         web_enabled=True,
         tailscale_enabled=True,
-        web_token="pair-token",
     )
 
     assert model.row("web-access").value is True
-    assert model.row("web-address").value == "https://192.168.1.50:8787"
-    assert model.row("web-address").qr_value
+    assert model.row("web-address").web_routes == (
+        ("LAN", "https://192.168.1.50:8787"), ("Tailscale IP", "https://100.64.0.50:8787"),
+    )
+    assert model.row("browser-sign-in").qr_value == "https://192.168.1.50:8787"
     assert model.row("tailscale").value is True
-    assert model.row("tailscale-address").value == "https://100.64.0.50:8787"
-    assert model.row("tailscale-address").qr_value
 
 
 def test_offline_lan_never_exposes_an_unusable_address_or_qr() -> None:
@@ -240,7 +284,6 @@ def test_offline_lan_never_exposes_an_unusable_address_or_qr() -> None:
         ip_address="Offline",
         web_runtime_available=True,
         web_enabled=True,
-        web_token="pair-token",
     )
 
     assert model.row("web-address").available is False
@@ -249,7 +292,7 @@ def test_offline_lan_never_exposes_an_unusable_address_or_qr() -> None:
 
 
 def test_web_access_disable_confirmation_matches_transition() -> None:
-    model = build_fixture_model(tailscale_installed=True)
+    model = build_fixture_model(tailscale_installed=True, tailscale_address="100.64.0.50")
     model.select("web-access")
     model.dispatch(Action.SELECT)
     model.dispatch(Action.SELECT)

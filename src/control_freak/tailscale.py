@@ -20,6 +20,14 @@ MANAGED_ROOT = Path("/userdata/system/control-freak/tailscale")
 MANAGED_CLI = MANAGED_ROOT / "tailscale"
 MANAGED_DAEMON = MANAGED_ROOT / "tailscaled"
 MANAGED_MANIFEST = MANAGED_ROOT / "install.json"
+# Other known locations for an independently managed Tailscale install that Control
+# Freak must detect and never replace. /userdata/system/tailscale/bin/tailscale is
+# Batocera's own userdata-rooted layout for a hand-installed/managed tailscaled.
+EXTERNAL_CLI_CANDIDATES = (
+    SYSTEM_CLI,
+    Path("/userdata/tailscale/tailscale"),
+    Path("/userdata/system/tailscale/bin/tailscale"),
+)
 UPGRADE_JOURNAL = "tailscale-upgrade.json"
 UPGRADE_NAME = re.compile(r"\.tailscale-(?:backup|install|failed)-[0-9a-z_-]+")
 UPGRADE_BACKUP = re.compile(r"\.tailscale-backup-[0-9a-z_-]+")
@@ -165,7 +173,7 @@ def _open_trusted_executable(path: Path) -> tuple[int, os.stat_result]:
 
 
 def _trusted_candidates() -> tuple[Path, ...]:
-    return SYSTEM_CLI, MANAGED_CLI, Path("/userdata/tailscale/tailscale")
+    return SYSTEM_CLI, MANAGED_CLI, *EXTERNAL_CLI_CANDIDATES[1:]
 
 
 def _hash_fd(fd: int) -> str:
@@ -264,7 +272,7 @@ def _run_cli(arguments: list[str], *, run=subprocess.run, **kwargs):
 
 def status(*, run=subprocess.run) -> dict[str, str | bool | list[str]]:
     cli = cli_path()
-    base: dict[str, str | bool | list[str]] = {"installed": cli is not None, "state": "Not installed", "ip": "", "name": "", "tags": [], "login_url": ""}
+    base: dict[str, str | bool | list[str]] = {"installed": cli is not None, "state": "Not installed", "ip": "", "name": "", "dns_name": "", "tags": [], "login_url": ""}
     if cli is None:
         return base
     try:
@@ -281,12 +289,14 @@ def status(*, run=subprocess.run) -> dict[str, str | bool | list[str]]:
     raw_tags = self_node.get("Tags")
     tags = raw_tags if isinstance(raw_tags, list) else []
     hostname = self_node.get("HostName")
+    dns_name = self_node.get("DNSName")
     auth_url = value.get("AuthURL")
     return {
         **base,
         "state": backend if isinstance(backend, str) and backend else "Stopped",
         "ip": next((item for item in addresses if isinstance(item, str) and ":" not in item), ""),
         "name": hostname if isinstance(hostname, str) else "",
+        "dns_name": dns_name if isinstance(dns_name, str) else "",
         "tags": [item for item in tags if isinstance(item, str)],
         "login_url": auth_url if isinstance(auth_url, str) else "",
     }
@@ -835,7 +845,7 @@ def _prepare_payload(staging: Path, archive: bytes, architecture: str) -> Path:
 
 
 def _install_serialized(*, run=subprocess.run, parent_fd: int) -> dict[str, str | bool | list[str]]:
-    for external in (SYSTEM_CLI, Path("/userdata/tailscale/tailscale")):
+    for external in (SYSTEM_CLI, *EXTERNAL_CLI_CANDIDATES[1:]):
         try:
             descriptor, _ = _open_trusted_executable(external)
         except OSError:

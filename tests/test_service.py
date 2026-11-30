@@ -130,7 +130,7 @@ def build_app(app: Path, release_id: str, web: str) -> None:
     native = userdata / "roms/pygame/gamelist.xml"
     native.parent.mkdir(parents=True, exist_ok=True)
     native.parent.chmod(0o755)
-    native.write_text("""<gameList><game><path>./control-freak-launcher/control-freak.pygame</path><name>Control Freak</name><desc>Controller-first settings and management for Batocera.</desc><genre>Utility</genre><image>../../system/control-freak/app/image.png</image><developer>Haku</developer><publisher>Haku</publisher><players>1</players></game></gameList>\n""")
+    native.write_text("""<gameList><game><path>./control-freak-launcher/control-freak.pygame</path><name>Control Freak</name><desc>Controller-first settings and management for Batocera.</desc><genre>Utility</genre><image>./images/control-freak.png</image><developer>Haku</developer><publisher>Haku</publisher><players>1</players></game></gameList>\n""")
     native.chmod(0o644)
     (app / "install-manifest.json").write_text(json.dumps({"version": 9, "static": static, "service": {"name": "control_freak", "sha256": "0" * 64, "mode": 0o755}, "registration": registration, "registration_strategy": "native", "releases": [release_id]}))
 
